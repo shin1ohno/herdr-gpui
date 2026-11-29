@@ -18,6 +18,8 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
+    #[error("herdr-core did not send a first paint after the zero-history retry")]
+    FirstPaintTimeout,
     #[error(transparent)]
     Frame(#[from] frame::Error),
     #[error("herdr-core sent an invalid {0} answer")]
