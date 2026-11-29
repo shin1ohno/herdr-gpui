@@ -198,3 +198,77 @@ fn explicit_close_and_drop_send_only_one_close() {
         (7, Kind::Data, b"x".as_slice())
     );
 }
+
+#[test]
+fn timeout_remains_an_error_after_late_retry_output() {
+    let (mut terminal, mut mock, _backend) = setup();
+    retry(&mut terminal, &mut mock);
+    terminal.expire_first_paint();
+    assert!(matches!(
+        terminal.next(Duration::ZERO),
+        Err(Error::FirstPaintTimeout)
+    ));
+    mock.send(7, Kind::Data, b"late screen");
+    assert!(matches!(
+        terminal.next(Duration::from_secs(1)),
+        Err(Error::FirstPaintTimeout)
+    ));
+}
+
+#[test]
+fn observer_retry_recreates_emulator_at_the_new_server_size() {
+    let (core, mut mock) = connected();
+    let backend = CoreBackend::new(core, 50_000).with_attach_history(10_000);
+    let mut terminal = thread::scope(|scope| {
+        let attach = scope.spawn(|| {
+            backend.attach(
+                &TerminalId::new("t1").unwrap(),
+                Size::new(80, 24).unwrap(),
+                Role::Observer,
+            )
+        });
+        let list = mock.request();
+        assert_eq!(list["method"], "terminal.list");
+        mock.answer(&list, json!({"terminals": [terminal_record("t1")]}));
+        let request = mock.request();
+        assert_eq!(request["params"]["observe"], true);
+        mock.answer(
+            &request,
+            json!({"channel": 5, "terminal": terminal_record("t1")}),
+        );
+        attach.join().unwrap().unwrap()
+    });
+    terminal.expire_first_paint();
+    thread::scope(|scope| {
+        let next = scope.spawn(|| terminal.next(Duration::ZERO));
+        let close = mock.frame();
+        assert_eq!((close.channel, close.kind), (5, Kind::Close));
+        let request = mock.request();
+        assert_eq!(request["method"], "terminal.attach");
+        assert_eq!(request["params"]["terminal"], "t1");
+        assert_eq!(request["params"]["observe"], true);
+        assert!(request["params"].get("history").is_none());
+        let mut record = terminal_record("t1");
+        record["cols"] = json!(40);
+        record["rows"] = json!(10);
+        mock.answer(&request, json!({"channel": 7, "terminal": record}));
+        next.join().unwrap().unwrap();
+    });
+    mock.send(7, Kind::Data, b"fresh screen");
+    let updates = terminal.next(Duration::from_secs(1)).unwrap();
+    let frame = updates
+        .iter()
+        .find_map(|update| match update {
+            sheprd_backend::SurfaceUpdate::Frame(frame) => Some(frame),
+            _ => None,
+        })
+        .expect("retry publishes a full frame");
+    assert_eq!((frame.width, frame.height), (40, 10));
+    let text: String = frame
+        .cells
+        .iter()
+        .take(12)
+        .map(|cell| cell.symbol.as_str())
+        .collect();
+    assert_eq!(text, "fresh screen");
+}
