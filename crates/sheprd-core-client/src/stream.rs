@@ -259,6 +259,7 @@ impl Stream {
 /// One attached terminal: its first paint and live output, and the viewer's
 /// keys, size, focus, and display facts going back.
 pub struct Attachment {
+    closed: bool,
     stream: Stream,
     /// The terminal as it was when attached.
     pub terminal: Terminal,
@@ -266,7 +267,22 @@ pub struct Attachment {
 
 impl Attachment {
     pub(crate) fn new(stream: Stream, terminal: Terminal) -> Self {
-        Self { stream, terminal }
+        Self {
+            closed: false,
+            stream,
+            terminal,
+        }
+    }
+
+    pub(crate) fn close(&mut self) -> Result<()> {
+        if !self.closed {
+            self.stream
+                .link
+                .send(self.stream.channel, Kind::Close, &[])?;
+            self.closed = true;
+            self.stream.link.shared.remove_route(self.stream.channel);
+        }
+        Ok(())
     }
 
     pub fn channel(&self) -> u32 {
@@ -326,7 +342,7 @@ impl Attachment {
 
 impl Drop for Attachment {
     fn drop(&mut self) {
-        self.stream.close();
+        let _ = self.close();
     }
 }
 

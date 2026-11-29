@@ -99,6 +99,10 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
+    pub(crate) fn remove_route(&self, channel: u32) {
+        locked(&self.routes).remove(&channel);
+    }
+
     /// Fails every waiting call and ends every stream.
     fn lose(&self) {
         self.lost.store(true, Ordering::Release);

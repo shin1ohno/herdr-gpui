@@ -1,5 +1,7 @@
 //! Shared fixtures: a scripted core on the other end of a socket pair.
 
+mod attach_history;
+mod attach_history_recovery;
 mod backend;
 mod connection;
 mod diagnostics;

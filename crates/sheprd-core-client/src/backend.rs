@@ -2,6 +2,7 @@
 //! `TerminalInfo`, events become changes, and attached terminals are
 //! emulated here so the app receives cells as it does from Herdr 1.
 
+pub(crate) mod history;
 mod status;
 mod terminal;
 
@@ -21,6 +22,7 @@ pub use terminal::CoreTerminal;
 /// One core's terminals, shared by the workers that list, watch, and attach.
 #[derive(Clone)]
 pub struct CoreBackend {
+    attach_history: u32,
     core: Arc<Core>,
     /// Scrollback lines each attached terminal keeps.
     scrollback: usize,
@@ -29,9 +31,16 @@ pub struct CoreBackend {
 impl CoreBackend {
     pub fn new(core: Core, scrollback: usize) -> Self {
         Self {
+            attach_history: 0,
             core: Arc::new(core),
             scrollback,
         }
+    }
+
+    /// Requests an initial tail of server history on each attachment.
+    pub fn with_attach_history(mut self, lines: u32) -> Self {
+        self.attach_history = lines;
+        self
     }
 
     pub fn core(&self) -> &Core {
@@ -69,7 +78,14 @@ impl sheprd_backend::Backend for CoreBackend {
     }
 
     fn attach(&self, id: &TerminalId, size: Size, role: Role) -> Result<CoreTerminal> {
-        CoreTerminal::attach(&self.core, id, size, role, self.scrollback)
+        CoreTerminal::attach(
+            &self.core,
+            id,
+            size,
+            role,
+            self.scrollback,
+            self.attach_history,
+        )
     }
 
     fn spawn(&self, spawn: &Spawn) -> Result<TerminalInfo> {

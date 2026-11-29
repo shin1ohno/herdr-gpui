@@ -41,3 +41,17 @@ cargo test --locked -p herdr-core-client --features integration-test \
 
 The harness clears the core's environment on both sides of SSH, stops only
 its private core and terminals, and kills and reaps only the sshd it started.
+
+### Attach history
+
+`CoreBackend::new(core, scrollback)` retains its zero-history attach default.
+Use `.with_attach_history(lines)` to request a tail on each attach. The request
+is bounded by the local scrollback capacity, 10,000 physical rows and 2,000,000
+cells at the terminal width; the server can retain fewer rows. History applies
+only to the main screen. Observer requests also use the server-reported width.
+
+If a positive-history attach receives no first data within five seconds, the
+client detaches that viewer and retries the same terminal once without history.
+A further five seconds without data returns `Error::FirstPaintTimeout`. Live
+output following a dropped first paint is indistinguishable from the paint, so
+this fallback cannot guarantee recovery of every oversized replay.

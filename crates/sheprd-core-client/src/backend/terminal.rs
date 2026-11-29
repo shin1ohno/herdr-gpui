@@ -1,3 +1,4 @@
+use super::history::{self, FirstPaint};
 use crate::{Attachment, Core, End, Error, Result, WriteGate, wire::Attach};
 use sheprd_backend::{
     ClientMouseKind, ClientPaneInputEvent, Exit, KeyReporting, Role, ScrollPosition, Size,
@@ -22,6 +23,8 @@ pub struct CoreTerminal {
     attachment: Attachment,
     emulator: Emulator,
     end: Option<End>,
+    first_paint: Option<(Arc<Core>, TerminalId, usize, FirstPaint)>,
+    first_paint_timed_out: bool,
     /// The key events the program asked for when the view was last told.
     keys: Option<KeyReporting>,
     /// Whether the program read the mouse when the view was last told.
@@ -43,9 +46,27 @@ impl CoreTerminal {
         size: Size,
         role: Role,
         scrollback: usize,
+        attach_history: u32,
     ) -> Result<Self> {
+        let width = if role == Role::Observer && attach_history > 0 {
+            let list = core.list(false)?;
+            match list
+                .terminals
+                .iter()
+                .find(|terminal| terminal.address == id.as_str())
+            {
+                Some(terminal) => size
+                    .cols()
+                    .max(Size::new(terminal.cols, terminal.rows)?.cols()),
+                None => size.cols(),
+            }
+        } else {
+            size.cols()
+        };
+        let history = history::rows(attach_history, scrollback, width);
         let attachment = core.attach(&Attach {
             cols: size.cols(),
+            history,
             observe: role == Role::Observer,
             rows: size.rows(),
             terminal: id.as_str(),
@@ -62,6 +83,15 @@ impl CoreTerminal {
             attachment,
             emulator: Emulator::new(emulated, scrollback),
             end: None,
+            first_paint: (history > 0).then(|| {
+                (
+                    Arc::clone(core),
+                    id.clone(),
+                    scrollback,
+                    FirstPaint::new(Instant::now(), false),
+                )
+            }),
+            first_paint_timed_out: false,
             keys: None,
             reporting: None,
             role,
@@ -181,6 +211,9 @@ impl sheprd_backend::Terminal for CoreTerminal {
     }
 
     fn next(&mut self, timeout: Duration) -> Result<Vec<SurfaceUpdate>> {
+        if self.first_paint_timed_out {
+            return Err(Error::FirstPaintTimeout);
+        }
         match &self.end {
             Some(End::Lost) => return Err(Error::Lost),
             Some(End::Closed(_)) => return Ok(Vec::new()),
@@ -193,8 +226,53 @@ impl sheprd_backend::Terminal for CoreTerminal {
             }
             None => timeout,
         };
-        self.follow_size();
+        if self.first_paint.is_none() {
+            self.follow_size();
+        }
+        let timeout = self
+            .first_paint
+            .as_ref()
+            .map_or(timeout, |(_, _, _, paint)| {
+                timeout.min(paint.deadline.saturating_duration_since(Instant::now()))
+            });
         let chunk = self.attachment.read(timeout)?;
+        if !chunk.bytes.is_empty() || chunk.end.is_some() {
+            self.first_paint = None;
+        } else if self
+            .first_paint
+            .as_ref()
+            .is_some_and(|(_, _, _, paint)| paint.expired(Instant::now()))
+        {
+            let Some((core, id, scrollback, paint)) = self.first_paint.take() else {
+                unreachable!()
+            };
+            if paint.retry {
+                self.first_paint_timed_out = true;
+                return Err(Error::FirstPaintTimeout);
+            }
+            self.attachment.close()?;
+            let size = self.emulator.size();
+            let attachment = core.attach(&Attach {
+                cols: size.cols(),
+                rows: size.rows(),
+                observe: self.role == Role::Observer,
+                terminal: id.as_str(),
+                ..Attach::default()
+            })?;
+            let emulated = if self.role == Role::Observer {
+                Size::new(attachment.terminal.cols, attachment.terminal.rows).unwrap_or(size)
+            } else {
+                size
+            };
+            self.attachment = attachment;
+            self.emulator = Emulator::new(emulated, scrollback);
+            self.keys = None;
+            self.reporting = None;
+            self.scroll = None;
+            self.sync_since = None;
+            self.first_paint = Some((core, id, scrollback, FirstPaint::new(Instant::now(), true)));
+            return Ok(Vec::new());
+        }
         self.emulator.feed(&chunk.bytes);
         self.release_stale_sync();
         let mut updates: Vec<SurfaceUpdate> = self
@@ -248,5 +326,14 @@ impl sheprd_backend::Terminal for CoreTerminal {
             None => {}
         }
         Ok(updates)
+    }
+}
+
+#[cfg(test)]
+impl CoreTerminal {
+    pub(crate) fn expire_first_paint(&mut self) {
+        if let Some((_, _, _, paint)) = &mut self.first_paint {
+            paint.deadline = Instant::now();
+        }
     }
 }
