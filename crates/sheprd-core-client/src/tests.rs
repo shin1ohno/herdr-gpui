@@ -14,6 +14,7 @@ mod labels;
 mod live;
 mod put;
 mod raw_status;
+mod route;
 mod transport;
 mod write_gate;
 
