@@ -17,7 +17,7 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Bytes a stream may hold before its reader takes them. The core grants
@@ -111,13 +111,28 @@ impl Route {
     }
 
     /// Everything waiting, after at most `timeout` for something to arrive.
-    fn take(&self, timeout: Duration) -> Chunk {
+    ///
+    /// A wake can outlive what it announced: a read that finds bytes already
+    /// parked takes them without the wake their push sent, and that wake
+    /// stays in the slot. A wake therefore only means "look again"; the
+    /// read comes back empty only once `timeout` has passed.
+    pub(crate) fn take(&self, timeout: Duration) -> Chunk {
         let ready =
             |inbox: &Inbox| !inbox.bytes.is_empty() || (inbox.end.is_some() && !inbox.taken_end);
-        if !ready(&self.inbox()) {
-            let _ = self.wake.1.recv_timeout(timeout);
-        }
+        // Too far ahead to name an instant: wait for a wake alone.
+        let deadline = Instant::now().checked_add(timeout);
         let mut inbox = self.inbox();
+        while !ready(&inbox) {
+            drop(inbox);
+            let woken = match deadline {
+                Some(deadline) => self.wake.1.recv_deadline(deadline).is_ok(),
+                None => self.wake.1.recv().is_ok(),
+            };
+            inbox = self.inbox();
+            if !woken {
+                break;
+            }
+        }
         let bytes = std::mem::take(&mut inbox.bytes);
         let end = if inbox.taken_end {
             None
