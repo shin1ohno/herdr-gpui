@@ -256,6 +256,8 @@ enum Violation {
     JoinNotObservedAtAuth,
     /// R12: the tunnel still held a copy of the client key at the receipt.
     KeyHeld,
+    /// N1: a stopped routed scan returned before its legs were ended.
+    LegsLeftRunning,
     /// FT-8: the legs were not ended from the destination outwards.
     LegsOutOfOrder,
     /// R11: a log line carried a private value.
@@ -326,7 +328,9 @@ mod faults;
 mod host_ended;
 mod logs;
 mod open_stage;
+mod preflight;
 mod receipt;
 mod route;
 mod route_teardown;
+mod scan_stop;
 mod signing;

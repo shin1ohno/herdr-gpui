@@ -55,7 +55,7 @@ pub fn scan(target: &Target, pins: &Pins, stop: &AtomicBool) -> Result<Scan> {
         // The receiver is gone only when the caller stopped waiting.
         let _ = sender.send(scan_host(&target, pins).await.map_err(Into::into));
     });
-    wait_scan(&task, &receiver, stop)
+    wait_scan(&task, &receiver, stop, OnStop::Abort)
 }
 
 /// [`scan`] through `route`'s jumps: each jump is connected and
@@ -63,6 +63,11 @@ pub fn scan(target: &Target, pins: &Pins, stop: &AtomicBool) -> Result<Scan> {
 /// read over a `direct-tcpip` channel of the last jump, without
 /// authenticating at `target`. A jump's failure is [`crate::Error::Jump`].
 /// With [`Route::direct`] this is [`scan`], and `key` is not used.
+///
+/// A stop cuts and joins what the scan started, as a tunnel's teardown
+/// does: the jumps' sessions from the last outwards, a handshake in flight,
+/// and any running signature. This waits for that, within the teardown's
+/// deadlines, before it returns [`Failure::Cancelled`].
 pub fn scan_via(
     route: &Route,
     target: &Target,
@@ -103,10 +108,19 @@ pub(crate) fn scan_via_with(
     let jumps = route.jumps().to_vec();
     let key = key.clone();
     let target = target.clone();
-    // The caller's flag stops the scan by aborting its task, as for a
-    // direct scan; the signal here is never raised.
+    // The caller's flag raises this signal, which the legs observe as a
+    // tunnel's legs observe `Tunnel::stop`.
+    let signal = Arc::new(StopSignal::default());
+    let on_stop = if hooks.removes(Mutant::AbortScanOnStop) {
+        OnStop::Abort
+    } else {
+        OnStop::TearDown {
+            signal: Arc::clone(&signal),
+            within: deadlines.scan_teardown().saturating_add(STOP_POLL),
+        }
+    };
     let controls = Controls {
-        stop: Arc::new(StopSignal::default()),
+        stop: signal,
         teardown: Arc::new(TeardownSlot::default()),
         deadlines,
         hooks,
@@ -114,10 +128,13 @@ pub(crate) fn scan_via_with(
     let (sender, receiver) = mpsc::sync_channel::<Result<Scan>>(1);
     let task = handle.spawn(async move {
         let scanned = exec::scan(&jumps, &key, &target, pins, &controls).await;
+        // The scan's copies of the key and the pins go before the caller
+        // hears of its end.
+        drop((jumps, key, target, controls));
         // The receiver is gone only when the caller stopped waiting.
         let _ = sender.send(scanned.map_err(Into::into));
     });
-    wait_scan(&task, &receiver, stop)
+    wait_scan(&task, &receiver, stop, on_stop)
 }
 
 fn pin_list(pins: &Pins) -> Vec<HostKey> {
@@ -127,14 +144,33 @@ fn pin_list(pins: &Pins) -> Vec<HostKey> {
     }
 }
 
+/// What a scan's wait does once the caller's flag is set.
+enum OnStop {
+    /// A direct scan holds no session: its task is aborted.
+    Abort,
+    /// A routed scan's jumps hold sessions: `signal` asks its task to end
+    /// them, and the wait gives it `within` before aborting what is left.
+    TearDown {
+        signal: Arc<StopSignal>,
+        within: Duration,
+    },
+}
+
 /// Waits for a scan's task, looking at `stop` every [`STOP_POLL`].
 fn wait_scan(
     task: &tokio::task::JoinHandle<()>,
     receiver: &mpsc::Receiver<Result<Scan>>,
     stop: &AtomicBool,
+    on_stop: OnStop,
 ) -> Result<Scan> {
     loop {
         if stop.load(Ordering::Acquire) {
+            if let OnStop::TearDown { signal, within } = &on_stop {
+                signal.stop();
+                // The task reports only after its legs have ended; what it
+                // found no longer matters to a caller that stopped.
+                let _ = receiver.recv_timeout(*within);
+            }
             task.abort();
             return Err(Failure::Cancelled.into());
         }

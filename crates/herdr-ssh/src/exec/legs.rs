@@ -19,7 +19,7 @@ use russh::{
 };
 use tokio::{
     net::TcpStream,
-    time::{Instant, sleep, sleep_until, timeout, timeout_at},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 
 use super::{
@@ -125,6 +125,7 @@ pub(crate) async fn connect(
     started: &mut Started,
 ) -> Result<Instant, Ended> {
     let jumps = login.jumps.len();
+    verifiable(login.legs(), jumps)?;
     for (index, leg) in login.jumps.iter().enumerate() {
         connect_leg(index, leg, jumps, &login.key, controls, signers, started).await?;
     }
@@ -138,6 +139,19 @@ pub(crate) async fn connect(
         started,
     )
     .await
+}
+
+/// Refuses a route before anything is connected when one of `legs` pins
+/// only key types this client cannot verify: no key its host could offer
+/// would match, so the jumps before it would learn a user name and a
+/// signature for nothing (F1 review N2). The lowest such leg is reported.
+fn verifiable<'a>(legs: impl Iterator<Item = &'a Leg>, jumps: usize) -> Result<(), Ended> {
+    for (index, leg) in legs.enumerate() {
+        if config::pinned_host_keys(leg.pins()).is_empty() {
+            return Err(own_failure(index, jumps, Failure::HostKeyChanged));
+        }
+    }
+    Ok(())
 }
 
 async fn connect_leg(
@@ -400,6 +414,7 @@ async fn scan_through(
     started: &mut Started,
 ) -> Result<Scan, Ended> {
     let count = jumps.len();
+    verifiable(jumps.iter(), count)?;
     for (index, leg) in jumps.iter().enumerate() {
         connect_leg(index, leg, count, key, controls, signers, started).await?;
     }
@@ -408,25 +423,60 @@ async fn scan_through(
     };
     let connect_by = Instant::now() + controls.deadlines.connect;
     let stream = channel_to(last, target, started, controls, connect_by).await?;
-    scan_over(LegStream::Channel(stream), pins, connect_by)
+    // The destination's leg, so the teardown ends its handshake after the
+    // jumps' sessions are joined, as for any other leg.
+    started.legs.push(LegStarted::default());
+    let Some(this) = started.legs.last_mut() else {
+        return Err(Ended::Destination(Failure::Protocol));
+    };
+    scan_over(LegStream::Channel(stream), pins, controls, this, connect_by)
         .await
         .map_err(Ended::Destination)
 }
 
 /// The scan's key exchange over `stream`: the handler records the offered
 /// key and refuses every key, so the connection ends before
-/// authentication.
+/// authentication. A stop or the deadline cuts the stream and drives the
+/// handshake to its end, as [`handshake`] does.
 async fn scan_over(
     stream: LegStream,
     pins: Vec<HostKey>,
+    controls: &Controls,
+    this: &mut LegStarted,
     connect_by: Instant,
 ) -> Result<Scan, Failure> {
     let pinned = !pins.is_empty();
     let offered = OfferedSlot::default();
     let host_keys = config::scan_host_keys(&pins);
+    let transport = Arc::new(KillSwitch::new(controls.hooks.deaf_transport()));
+    this.transport = Some(Arc::clone(&transport));
     let client = Client::new(pins, false, Arc::clone(&offered));
+    let stream = Killable::new(stream, Arc::clone(&transport));
     let connecting = client::connect_stream(config::config(host_keys), stream, client);
-    let outcome = timeout_at(connect_by, connecting).await;
+    tokio::pin!(connecting);
+    let outcome = tokio::select! {
+        biased;
+        () = controls.stop.stopped() => Err(Failure::Cancelled),
+        () = sleep_until(connect_by) => Err(Failure::Timeout),
+        outcome = &mut connecting => Ok(outcome),
+    };
+    let outcome = match outcome {
+        Ok(outcome) => Some(outcome),
+        Err(cut) => {
+            transport.kill();
+            match timeout(controls.deadlines.join, &mut connecting).await {
+                // Unreachable while the check refuses every key; the
+                // teardown joins it.
+                Ok(Ok(handle)) => this.session = Some(Session::new(handle, &controls.hooks)),
+                Ok(Err(_)) => {}
+                Err(_) => this.unjoined = true,
+            }
+            if cut == Failure::Cancelled {
+                return Err(cut);
+            }
+            None
+        }
+    };
     match handler::take(&offered) {
         Some(Offered::Pinned) => return Ok(Scan::Trusted),
         Some(Offered::New(key)) => return Ok(Scan::New(vec![key])),
@@ -435,9 +485,13 @@ async fn scan_over(
         None => {}
     }
     Err(match outcome {
-        Err(_) => Failure::Timeout,
-        Ok(Err(error)) => classify(&error, None, pinned),
-        // Unreachable while the check refuses every key.
-        Ok(Ok(_)) => Failure::Protocol,
+        None => Failure::Timeout,
+        Some(Err(error)) => classify(&error, None, pinned),
+        // Unreachable while the check refuses every key; the teardown
+        // joins it.
+        Some(Ok(handle)) => {
+            this.session = Some(Session::new(handle, &controls.hooks));
+            Failure::Protocol
+        }
     })
 }
