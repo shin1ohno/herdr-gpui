@@ -285,7 +285,8 @@ fn ft16_what_the_jump_line_allows() -> Result<()> {
             .streamlocal_forward(forwarded.display().to_string())
             .await
         {
-            Ok(()) => "allowed".to_owned(),
+            // sshd binds the socket before it answers.
+            Ok(()) => format!("allowed (socket file exists: {})", forwarded.exists()),
             Err(error) => format!("refused ({error})"),
         };
         answers
@@ -430,5 +431,13 @@ fn ft14b_the_longest_accepted_line_authenticates() -> Result<()> {
         "printf longest",
     )?;
     ensure!(output == b"longest", "{exit:?}\n{}", jump.log());
+    // L3's record: J accepted the key from the longest line.
+    for line in jump
+        .log()
+        .lines()
+        .filter(|line| line.contains("Accepted publickey") || line.contains("Accepted key"))
+    {
+        eprintln!("L3 FT-14b J sshd.log: {line}");
+    }
     Ok(())
 }

@@ -475,6 +475,14 @@ fn ft15_an_ipv6_destination_is_bracketed() -> Result<()> {
     )?;
     ensure!(output == b"six", "{output:?} {exit:?}\n{}", jump.log());
     ensure!(accepted(&host)? == 1, "{}", host.log());
+    // L3's record: T's own lines for the connection J made to [::1].
+    for line in host
+        .log()
+        .lines()
+        .filter(|line| line.contains("Connection from ::1") || line.contains("Accepted publickey"))
+    {
+        eprintln!("L3 FT-15 T sshd.log: {line}");
+    }
     Ok(())
 }
 
