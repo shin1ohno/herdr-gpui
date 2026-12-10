@@ -37,3 +37,9 @@ jobs:
       # E0451 is checked with rustc directly.
       - run: bash crates/herdr-ssh/scripts/check-receipt-forgery.sh
       - run: cargo clippy --locked -p herdr-ssh --all-targets -- -D warnings
+  # GitHub dispatches a workflow only once it is on the default branch, so a
+  # dispatch of this one also runs sheprd-client-ssh.yml on the same commit;
+  # a pull request runs that workflow on its own.
+  sheprd-client-ssh:
+    if: github.repository == 'shin1ohno/herdr-gpui' && github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/sheprd-client-ssh.yml

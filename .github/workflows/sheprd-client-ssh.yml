@@ -24,7 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup show active-toolchain
-      - run: cargo test --locked -p sheprd-client ssh::
+      - run: "cargo test --locked -p sheprd-client ssh::"
   consumers-linux:
     if: github.repository == 'shin1ohno/herdr-gpui'
     name: herdr-ssh consumers (ubuntu-24.04)
