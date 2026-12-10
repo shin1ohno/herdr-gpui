@@ -4,6 +4,13 @@ name: Fork herdr-ssh
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      # Hosted arm64 macOS runners can stay unacquired for lack of capacity;
+      # a dispatch may name another macOS image, such as macos-15-intel.
+      macos_runner:
+        description: The runner label of the macOS jobs
+        type: string
+        default: macos-15
 permissions:
   contents: read
 jobs:
@@ -13,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, ubuntu-24.04]
+        runner: ["${{ inputs.macos_runner || 'macos-15' }}", ubuntu-24.04]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
@@ -49,3 +56,5 @@ jobs:
   sheprd-client-ssh:
     if: github.repository == 'shin1ohno/herdr-gpui' && github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/sheprd-client-ssh.yml
+    with:
+      macos_runner: ${{ inputs.macos_runner || 'macos-15' }}

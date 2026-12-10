@@ -6,7 +6,17 @@ name: Fork sheprd-client SSH
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: The runner label of the macOS jobs
+        type: string
+        default: macos-15
   workflow_call:
+    inputs:
+      # herdr-ssh.yml passes its own dispatch input on.
+      macos_runner:
+        type: string
+        default: macos-15
 permissions:
   contents: read
 jobs:
@@ -16,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, ubuntu-24.04]
+        runner: ["${{ inputs.macos_runner || 'macos-15' }}", ubuntu-24.04]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
@@ -43,8 +53,8 @@ jobs:
       - run: cargo test --locked -p sheprd-core-client --features integration-test --no-run
   ios:
     if: github.repository == 'shin1ohno/herdr-gpui'
-    name: iOS type check (macos-15)
-    runs-on: macos-15
+    name: iOS type check (${{ inputs.macos_runner || 'macos-15' }})
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
