@@ -19,7 +19,7 @@
 
 use std::net::Ipv6Addr;
 
-use crate::{Error, Result};
+use crate::{Error, PinName, Result};
 
 /// The longest user name accepted, in bytes.
 const USER_LIMIT: usize = 256;
@@ -65,14 +65,15 @@ impl Target {
         })
     }
 
-    /// The name host keys are pinned under: `host` on port 22, otherwise
-    /// `[host]:port`, as OpenSSH writes it.
-    pub fn known_hosts_name(&self) -> String {
-        if self.port == DEFAULT_PORT {
+    /// The target's own name for its pinned host keys: `host` on port 22,
+    /// otherwise `[host]:port`, as OpenSSH writes it. A host key alias
+    /// ([`PinName::alias`]) names the same host's pins another way.
+    pub fn pin_name(&self) -> PinName {
+        PinName::of_target(if self.port == DEFAULT_PORT {
             self.host.clone()
         } else {
             format!("[{}]:{}", self.host, self.port)
-        }
+        })
     }
 }
 
@@ -123,7 +124,7 @@ fn split_host_port(rest: &str) -> Result<(String, u16)> {
         }
         Some((host, port)) => (host, parse_port(port)?),
     };
-    Ok((normalize_host_name(host)?, port))
+    Ok((host_name(host).map_err(invalid)?, port))
 }
 
 fn normalize_ipv6(address: &str) -> Result<String> {
@@ -136,34 +137,34 @@ fn normalize_ipv6(address: &str) -> Result<String> {
         .map_err(|_| invalid("the brackets do not contain an IPv6 address"))
 }
 
-fn normalize_host_name(host: &str) -> Result<String> {
+/// A host name in the grammar above, lower-cased and without its one
+/// trailing dot; `Err` is why it is not one. Host key aliases share it.
+pub(crate) fn host_name(host: &str) -> Result<String, &'static str> {
     if !host.is_ascii() {
-        return Err(invalid("write a non-ASCII host name in punycode (xn--)"));
+        return Err("write a non-ASCII host name in punycode (xn--)");
     }
     let host = host.strip_suffix('.').unwrap_or(host);
     if host.is_empty() {
-        return Err(invalid("the target has no host"));
+        return Err("the target has no host");
     }
     if host.len() > HOST_LIMIT {
-        return Err(invalid("the host name is too long"));
+        return Err("the host name is too long");
     }
     for label in host.split('.') {
         if label.is_empty() {
-            return Err(invalid("the host name has an empty label"));
+            return Err("the host name has an empty label");
         }
         if label.len() > LABEL_LIMIT {
-            return Err(invalid("a host name label is longer than 63 characters"));
+            return Err("a host name label is longer than 63 characters");
         }
         if label.starts_with('-') || label.ends_with('-') {
-            return Err(invalid("a host name label starts or ends with '-'"));
+            return Err("a host name label starts or ends with '-'");
         }
         if !label
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
-            return Err(invalid(
-                "a host name may contain only letters, digits, '-', and '.'",
-            ));
+            return Err("a host name may contain only letters, digits, '-', and '.'");
         }
     }
     Ok(host.to_ascii_lowercase())

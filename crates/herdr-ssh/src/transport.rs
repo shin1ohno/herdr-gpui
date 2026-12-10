@@ -11,6 +11,10 @@
 //!
 //! The task owns the stream until its future finishes, so the stream's drop
 //! also shows that the task has ended when its handle can no longer join it.
+//!
+//! A route's first leg runs over TCP; each later leg runs over a
+//! `direct-tcpip` channel of the session before it ([`LegStream`]), wrapped
+//! the same way.
 
 use std::{
     io,
@@ -22,8 +26,10 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+use russh::{ChannelStream, client::Msg};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpStream,
     sync::Notify,
 };
 
@@ -176,3 +182,50 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Killable<S> {
 
 #[cfg(test)]
 mod tests;
+
+/// What one leg's session runs over: TCP to the first leg of a route, or a
+/// `direct-tcpip` channel of the previous leg's session.
+pub(crate) enum LegStream {
+    Tcp(TcpStream),
+    Channel(ChannelStream<Msg>),
+}
+
+impl AsyncRead for LegStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Channel(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for LegStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Channel(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Channel(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Channel(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}

@@ -4,7 +4,10 @@
 //! `UnixStream::pair()`, so `sheprd-client` can read the remote bridge exactly
 //! as it reads an `ssh` child's (docs/ios.md, "SSH transport"); and carry TCP
 //! connections to a port on the host's loopback over `direct-tcpip` channels
-//! of a dedicated connection with the same policy ([`forward`]).
+//! of a dedicated connection with the same policy ([`forward`]). Each of them
+//! can reach its host through up to [`MAX_JUMPS`] jump hosts, as `ssh -J`
+//! ([`exec_via`], [`scan_via`], [`Forward::connect_via`]); host keys may be
+//! pinned under a host key alias ([`PinName`]).
 //!
 //! russh does the protocol on one process-wide current-thread tokio runtime
 //! that lives on its own thread; nothing async crosses this crate's API. The
@@ -35,6 +38,9 @@ mod handler;
 mod hooks;
 mod host_key;
 mod known_hosts;
+mod permit;
+mod pin_name;
+mod route;
 mod runtime;
 mod target;
 pub mod teardown;
@@ -45,10 +51,13 @@ mod tunnel;
 // keep-sorted end
 
 pub use client_key::{ClientKey, SignError};
-pub use error::{Error, Failure, Result};
+pub use error::{Error, Failure, JumpFailure, Result};
 pub use forward::Forward;
 pub use host_key::HostKey;
 pub use known_hosts::{KnownHosts, Pins};
+pub use permit::{JUMP_LINE_LIMIT, JumpLineError, PermitOpen, PermitSet};
+pub use pin_name::PinName;
+pub use route::{Leg, MAX_JUMPS, Route};
 pub use target::Target;
 pub use teardown::{Teardown, TeardownReceipt, TunnelId};
-pub use tunnel::{Scan, Tunnel, TunnelExit, exec, scan};
+pub use tunnel::{Scan, Tunnel, TunnelExit, exec, exec_via, scan, scan_via};

@@ -4,10 +4,12 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::sync::{Arc, Barrier};
 
 use super::*;
+use crate::Target;
 use crate::host_key::tests::{ECDSA, ED25519};
 
-fn target(text: &str) -> Target {
-    Target::parse(text).unwrap()
+/// The target's own pin name.
+fn target(text: &str) -> PinName {
+    Target::parse(text).unwrap().pin_name()
 }
 
 fn ed25519() -> HostKey {
@@ -299,4 +301,70 @@ fn forgetting_requires_the_pins_the_user_reviewed() {
     let reviewed = hosts.pins(&target).unwrap();
     hosts.forget_if_matches(&target, &reviewed).unwrap();
     assert_eq!(hosts.pins(&target).unwrap(), Pins::None);
+}
+
+// FT-13: pins under a host key alias.
+
+#[test]
+fn trusting_under_an_alias_writes_one_line_named_by_the_alias() {
+    let (_dir, hosts) = file_with("");
+    let alias = PinName::alias("Work-Pro.Home.Local.").unwrap();
+    hosts.trust(&alias, &[ed25519()]).unwrap();
+    assert_eq!(
+        contents(&hosts),
+        format!("work-pro.home.local ssh-ed25519 {ED25519}\n")
+    );
+    assert_eq!(hosts.pins(&alias).unwrap(), Pins::Keys(vec![ed25519()]));
+}
+
+#[test]
+fn alias_pins_and_target_name_pins_are_independent() {
+    let (_dir, hosts) = file_with("");
+    let alias = PinName::alias("work-pro").unwrap();
+    let own = target("a@10.0.0.2:2222");
+    hosts.trust(&own, &[ecdsa()]).unwrap();
+    assert_eq!(hosts.pins(&alias).unwrap(), Pins::None);
+    hosts.trust(&alias, &[ed25519()]).unwrap();
+    assert_eq!(hosts.pins(&own).unwrap(), Pins::Keys(vec![ecdsa()]));
+    assert_eq!(hosts.pins(&alias).unwrap(), Pins::Keys(vec![ed25519()]));
+    // The alias's pins went to the file under the alias, not the target name.
+    assert_eq!(
+        contents(&hosts),
+        format!("[10.0.0.2]:2222 ecdsa-sha2-nistp256 {ECDSA}\nwork-pro ssh-ed25519 {ED25519}\n")
+    );
+}
+
+#[test]
+fn forgetting_an_alias_keeps_the_target_name_pins_and_checks_the_reviewed_ones() {
+    let (_dir, hosts) = file_with("");
+    let alias = PinName::alias("work-pro").unwrap();
+    let own = target("a@work-pro.home.local");
+    hosts.trust(&own, &[ecdsa()]).unwrap();
+    hosts.trust(&alias, &[ed25519()]).unwrap();
+    let before = contents(&hosts);
+    assert!(matches!(
+        hosts.forget_if_matches(&alias, &Pins::Keys(vec![ecdsa()])),
+        Err(Error::PinnedMeanwhile)
+    ));
+    assert_eq!(contents(&hosts), before);
+    hosts
+        .forget_if_matches(&alias, &Pins::Keys(vec![ed25519()]))
+        .unwrap();
+    assert_eq!(hosts.pins(&alias).unwrap(), Pins::None);
+    assert_eq!(hosts.pins(&own).unwrap(), Pins::Keys(vec![ecdsa()]));
+}
+
+#[test]
+fn a_name_that_cannot_be_written_is_refused_before_the_file_changes() {
+    let (_dir, hosts) = file_with("");
+    let target = Target {
+        user: "a".into(),
+        host: "mac other,!mac".into(),
+        port: 22,
+    };
+    assert!(matches!(
+        hosts.trust(&target.pin_name(), &[ed25519()]),
+        Err(Error::InvalidTarget { .. })
+    ));
+    assert_eq!(contents(&hosts), "");
 }

@@ -122,3 +122,25 @@ fn the_key_comment_is_one_safe_word() {
         );
     }
 }
+
+/// C2.10's provisional mapping: a jump's own session reads as any host's;
+/// its channel classes name no SSH class until F2 gives them their own.
+#[test]
+fn a_jump_failure_reads_as_its_session_or_as_other() {
+    for failure in EVERY_FAILURE {
+        let exit = TunnelExit::Jump {
+            leg: 0,
+            failure: JumpFailure::Session(*failure),
+        };
+        assert_eq!(exit_failure(&exit), ssh_failure(*failure), "{exit:?}");
+    }
+    for failure in [
+        JumpFailure::ChannelRefused,
+        JumpFailure::ChannelTimeout,
+        JumpFailure::NextUnreachable,
+        JumpFailure::Prohibited,
+    ] {
+        let exit = TunnelExit::Jump { leg: 2, failure };
+        assert_eq!(exit_failure(&exit), SshFailure::Other, "{exit:?}");
+    }
+}

@@ -41,7 +41,7 @@ use std::{
 use tokio::sync::mpsc::{Sender, error::TrySendError};
 
 use crate::{
-    ClientKey, Failure, Pins, Target,
+    ClientKey, Failure, JumpFailure, Leg, Pins, Route, Target,
     exec::{Controls, Deadlines, Login},
     hooks::Hooks,
     runtime,
@@ -72,6 +72,11 @@ pub const UNREAD_LIMIT: usize = session::UNREAD_LIMIT;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
     Connect(Failure),
+    /// A jump of the route failed, while connecting or later.
+    Jump {
+        leg: usize,
+        failure: JumpFailure,
+    },
     Lost(Failure),
     Stopped,
 }
@@ -80,6 +85,7 @@ impl From<End> for Error {
     fn from(end: End) -> Self {
         match end {
             End::Connect(failure) => Self::Connect(failure),
+            End::Jump { leg, failure } => Self::Jump { leg, failure },
             End::Lost(failure) => Self::ConnectionLost(failure),
             End::Stopped => Self::Stopped,
         }
@@ -202,8 +208,30 @@ impl Forward {
         Self::start(target, key, pins, Deadlines::default(), Hooks::default())
     }
 
-    /// [`Forward::connect`] with its deadlines and test hooks. Every `Err`
-    /// comes before the task is spawned, so nothing reached the host.
+    /// [`Forward::connect`] through `route`'s jumps, connected and
+    /// authenticated as [`exec_via`](crate::exec_via) does; the channels
+    /// open at `target` and reach its own loopback. A jump's failure is
+    /// [`Error::Jump`]. A destination whose host and port are a jump's is
+    /// refused before anything is connected, as [`Error::Connect`] with
+    /// [`Failure::Protocol`] (`crate::Error::InvalidRoute` is not a
+    /// forward error).
+    pub fn connect_via(
+        route: &Route,
+        target: &Target,
+        key: &ClientKey,
+        pins: &Pins,
+    ) -> Result<Self> {
+        Self::start_via(
+            route,
+            target,
+            key,
+            pins,
+            Deadlines::default(),
+            Hooks::default(),
+        )
+    }
+
+    /// [`Forward::connect`] with its deadlines and test hooks.
     pub(crate) fn start(
         target: &Target,
         key: &ClientKey,
@@ -211,9 +239,24 @@ impl Forward {
         deadlines: Deadlines,
         hooks: Hooks,
     ) -> Result<Self> {
-        let pins = match pins {
-            Pins::Keys(keys) if !keys.is_empty() => keys.clone(),
-            Pins::Keys(_) | Pins::None => return Err(Error::Connect(Failure::HostKeyUnknown)),
+        Self::start_via(&Route::direct(), target, key, pins, deadlines, hooks)
+    }
+
+    /// [`Forward::connect_via`] with its deadlines and test hooks. Every
+    /// `Err` comes before the task is spawned, so nothing reached any host.
+    pub(crate) fn start_via(
+        route: &Route,
+        target: &Target,
+        key: &ClientKey,
+        pins: &Pins,
+        deadlines: Deadlines,
+        hooks: Hooks,
+    ) -> Result<Self> {
+        if route.check_destination(target).is_err() {
+            return Err(Error::Connect(Failure::Protocol));
+        }
+        let Ok(destination) = Leg::pinned(target.clone(), pins) else {
+            return Err(Error::Connect(Failure::HostKeyUnknown));
         };
         let id = teardown::next_tunnel_id().map_err(io::Error::other)?;
         let handle = runtime::handle()?;
@@ -222,9 +265,9 @@ impl Forward {
         let stop = Arc::new(StopSignal::default());
         let teardown = Arc::new(TeardownSlot::default());
         let login = Login {
-            target: target.clone(),
+            jumps: route.jumps().to_vec(),
+            destination,
             key: key.clone(),
-            pins,
         };
         let controls = Controls {
             stop: Arc::clone(&stop),
@@ -232,14 +275,17 @@ impl Forward {
             deadlines,
             hooks,
         };
+        // Every leg may take its connect and setup deadlines.
+        let legs = u32::try_from(route.jumps().len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
         // The task is never aborted: a stop or the last sender's drop ends
         // it through its teardown.
         drop(handle.spawn(session::run(login, received, Arc::clone(&end), controls)));
         Ok(Self {
             end,
             id,
-            patience: deadlines.connect
-                + deadlines.setup
+            patience: (deadlines.connect + deadlines.setup).saturating_mul(legs)
                 + deadlines.setup
                 + session::ANSWER_MARGIN,
             requests,

@@ -216,11 +216,11 @@ fn a_real_core_over_ssh_streams_and_survives_detach() -> Result<()> {
         anyhow::bail!("private sshd must require explicit trust");
     };
     let hosts = KnownHosts::new(ssh.directory().join("known_hosts"));
-    hosts.trust(&target, &keys)?;
+    hosts.trust(&target.pin_name(), &keys)?;
     let (stream, tunnel) = herdr_ssh::exec(
         &target,
         &key,
-        &hosts.pins(&target)?,
+        &hosts.pins(&target.pin_name())?,
         &fixture.ssh_command()?,
     )?;
     stream.set_read_timeout(Some(Duration::from_millis(10)))?;

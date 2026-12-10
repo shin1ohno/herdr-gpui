@@ -16,6 +16,9 @@ use std::{sync::Arc, time::Duration};
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Mutant {
     // keep-sorted start
+    /// FT-3: the handler lets any host key go on to authentication, so the
+    /// client sends a user name and a signature before the host-key check.
+    AcceptAnyHostKey,
     /// R7: dropping a tunnel waits for its teardown.
     BlockingDrop,
     /// R8: a session task that outlives its deadline still yields `Complete`.
@@ -24,8 +27,12 @@ pub(crate) enum Mutant {
     CompleteOnPanic,
     /// R3: a signing closure that outlives its deadline still yields `Complete`.
     CompleteOnSignerTimeout,
-    /// R9: `exec` reaches the host before refusing a target without pins.
+    /// R9: `exec`, or a route's `Leg::pinned`, reaches the host before
+    /// refusing a target without pins (FT-1 extends it to the first jump).
     ConnectBeforePinCheck,
+    /// FT-8 (c): every leg's join gets the whole teardown deadline, rather
+    /// than all legs sharing one.
+    DeadlinePerLeg,
     /// Open stage: a stop or deadline drops the handshake future instead of
     /// cutting the stream and driving it to its end.
     DropConnectingOnCut,
@@ -37,8 +44,10 @@ pub(crate) enum Mutant {
     KeepInputForwarder,
     /// Condition 4: the request (key and pins) outlives the receipt.
     KeepRequest,
-    /// R11: the teardown log names the target.
+    /// R11: the teardown log names the target and every jump (FT-11).
     LogTarget,
+    /// FT-14: `ClientKey::jump_line` has no length check.
+    NoJumpLineLimit,
     /// Re-review B1: the teardown polls the session's join again after the
     /// failure classification has already completed it, as the first head
     /// of this change did.
@@ -47,9 +56,14 @@ pub(crate) enum Mutant {
     ReceiptBeforeExit,
     /// R1: the receipt is settled without joining the session task.
     ReceiptBeforeJoin,
+    /// FT-8 (b): a jump leg's signer is counted by a tracker of its own,
+    /// which the teardown does not wait for.
+    SignerPerLeg,
     /// B1 at authentication: a failed authentication returns without
     /// observing whether the session ended.
     SkipAuthSessionError,
+    /// FT-8 (a): the teardown drops a jump's session without joining it.
+    SkipJumpJoin,
     // keep-sorted end
 }
 
@@ -65,6 +79,9 @@ pub(crate) enum Event {
     ExecSent,
     /// The tunnel's exit was given to `wait_exit`.
     ExitRecorded,
+    /// The teardown finished with this leg (0 is the first jump): its
+    /// session joined, or cut and its stream dropped.
+    LegEnded(usize),
     /// The teardown settled `Complete`.
     Receipt,
     /// The end of russh's session task was observed through its handle.

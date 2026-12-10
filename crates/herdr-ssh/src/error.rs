@@ -32,6 +32,37 @@ pub enum Failure {
     // keep-sorted end
 }
 
+/// Why a route failed at one of its jumps (C2.3); the jump's index is kept
+/// beside it. Like [`Failure`], each class comes from russh's typed results,
+/// never from text the jump host sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum JumpFailure {
+    // keep-sorted start
+    /// The jump refused the channel to the next host for a reason other
+    /// than the two below: an unknown channel type, a resource shortage, or
+    /// a reason code outside RFC 4254.
+    #[error("the jump host refused the connection to the next host")]
+    ChannelRefused,
+    /// The jump did not answer the channel request within the next leg's
+    /// connect deadline.
+    #[error("the jump host did not open the connection to the next host in time")]
+    ChannelTimeout,
+    /// The jump accepted the channel request but could not connect to the
+    /// next host (`SSH_OPEN_CONNECT_FAILED`).
+    #[error("the jump host could not reach the next host")]
+    NextUnreachable,
+    /// The jump does not allow this key to open a channel to the next host
+    /// (`SSH_OPEN_ADMINISTRATIVELY_PROHIBITED`): a `restrict` line, a
+    /// `permitopen` that does not list it, or `AllowTcpForwarding no`.
+    #[error("the jump host does not allow forwarding to the next host")]
+    Prohibited,
+    /// The jump's own session failed: it was unreachable, its key is not
+    /// pinned or changed, it refused this device's key, or it went away.
+    #[error(transparent)]
+    Session(Failure),
+    // keep-sorted end
+}
+
 /// Errors from this crate's API. Connection failures are [`Failure`]s;
 /// the other variants are local.
 #[derive(Debug, Error)]
@@ -41,14 +72,25 @@ pub enum Error {
     Failure(#[from] Failure),
     #[error(transparent)]
     Forward(#[from] crate::forward::Error),
+    /// A host key alias outside the host-name grammar ([`crate::PinName::alias`]).
+    #[error("invalid host key alias: {reason}")]
+    InvalidAlias { reason: &'static str },
     /// A client public key that is not an uncompressed P-256 point.
     #[error("invalid device key: {reason}")]
     InvalidClientKey { reason: &'static str },
+    /// A route with no jump or more than [`crate::MAX_JUMPS`], or one that
+    /// names a host and port twice, its destination included.
+    #[error("invalid SSH route: {reason}")]
+    InvalidRoute { reason: &'static str },
     /// A target that is not `user@host[:port]` as docs/ios.md defines it.
     #[error("invalid SSH target: {reason}")]
     InvalidTarget { reason: &'static str },
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// The route failed at jump `leg` (0 is the jump this device connects
+    /// to) before its destination was reached.
+    #[error("jump host {} of the route failed: {failure}", .leg + 1)]
+    Jump { leg: usize, failure: JumpFailure },
     /// The `known_hosts` file could not be read, parsed, or written.
     #[error("known hosts file {operation}")]
     KnownHosts {

@@ -6,7 +6,10 @@
 //! deadline).
 
 use super::*;
-use crate::test_host::{Behavior, Seen, TestHost};
+use crate::{
+    Leg, Route,
+    test_host::{Behavior, Seen, TestHost},
+};
 
 /// The runtime has two blocking threads; these tests each hold one, so they
 /// take turns rather than starve each other's signatures.
@@ -103,5 +106,57 @@ fn r3_completing_despite_a_stuck_signature_is_caught() {
     assert_eq!(
         r3_check(Some(Mutant::CompleteOnSignerTimeout)),
         Err(Violation::CompleteInsteadOfUnproven)
+    );
+}
+
+/// FT-8 mutant (b): one signing tracker for the whole route, so a signature
+/// still running at a jump holds the receipt back as one at the destination
+/// does.
+fn ft8_signer_check(mutant: Option<Mutant>) -> Result<(), Violation> {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let jump = TestHost::start(Behavior::Silent);
+    let host = TestHost::start(Behavior::Silent);
+    let route = Route::through(vec![
+        Leg::pinned(target(jump.port), &jump.pins).map_err(fixture)?,
+    ])
+    .map_err(fixture)?;
+    let gate = Arc::new(SignGate::default());
+    let run = start_watched_via(
+        &route,
+        &target(host.port),
+        &host.pins,
+        watched_key(33, Some(Arc::clone(&gate))),
+        "signed",
+        Deadlines::default(),
+        removing(mutant),
+    );
+    // The first signature is the jump's.
+    if !gate.wait_entered(SETTLE) {
+        gate.open();
+        return Err(fixture("the jump's signing closure never started"));
+    }
+    run.tunnel.stop();
+    let early = run.tunnel.wait_teardown(Duration::from_secs(3));
+    gate.open();
+    if early.is_some() {
+        return Err(Violation::SettledWhileSigning);
+    }
+    let _ = receipt(&run.tunnel)?;
+    if Seen::get(&host.seen.connections) != 0 {
+        return Err(fixture("the destination was reached after the stop"));
+    }
+    Ok(())
+}
+
+#[test]
+fn ft8_no_receipt_while_a_jump_signature_runs() {
+    holds(ft8_signer_check(None));
+}
+
+#[test]
+fn ft8_a_signing_tracker_per_leg_is_caught() {
+    assert_eq!(
+        ft8_signer_check(Some(Mutant::SignerPerLeg)),
+        Err(Violation::SettledWhileSigning)
     );
 }

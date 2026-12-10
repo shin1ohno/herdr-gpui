@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::Failure;
+use crate::{Failure, JumpFailure};
 
 /// Why a forward could not carry a connection. Every variant is classified
 /// from russh's typed results or this crate's own checks; nothing the host
@@ -26,6 +26,10 @@ pub enum Error {
     InvalidPort,
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// A jump of the forward's route failed (0 is the jump this device
+    /// connects to), while connecting or later.
+    #[error("the forwarding connection failed at jump host {}: {failure}", .leg + 1)]
+    Jump { leg: usize, failure: JumpFailure },
     /// A destination host other than the host's own loopback.
     #[error("only the host's loopback can be forwarded to")]
     NotLoopback,

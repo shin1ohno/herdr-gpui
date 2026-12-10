@@ -72,7 +72,14 @@ impl ClientKey {
     /// of `comment` other than visible ASCII become `-`, so the comment can
     /// neither break the line nor start another.
     pub fn authorized_keys_line(&self, comment: &str) -> String {
-        let mut line = format!("restrict {ALGORITHM} {}", STANDARD.encode(self.blob()));
+        format!("restrict {}", self.key_and_comment(comment))
+    }
+
+    /// The key fields of an `authorized_keys` line and its comment, in which
+    /// characters other than visible ASCII become `-`; shared by every line
+    /// this crate makes.
+    pub(crate) fn key_and_comment(&self, comment: &str) -> String {
+        let mut line = format!("{ALGORITHM} {}", STANDARD.encode(self.blob()));
         if !comment.is_empty() {
             line.push(' ');
             line.extend(

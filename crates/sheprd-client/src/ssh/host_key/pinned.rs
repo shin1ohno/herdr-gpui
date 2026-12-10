@@ -19,7 +19,7 @@ pub fn scan_host_key(target: &str) -> Result<HostKeyScan> {
     let parsed = in_process::parse(target)?;
     let known_hosts = in_process::known_hosts_path()?;
     let pins = herdr_ssh::KnownHosts::new(&known_hosts)
-        .pins(&parsed)
+        .pins(&parsed.pin_name())
         .map_err(in_process::Error::Ssh)?;
     Ok(match scan(&parsed, &pins)? {
         Ok(Scan::Trusted) => HostKeyScan::Trusted,
@@ -46,7 +46,7 @@ pub fn scan_host_key(target: &str) -> Result<HostKeyScan> {
 /// is refused as a changed key, never overwritten. Blocks on disk: call it
 /// from a background thread.
 pub fn trust_host_key(key: &NewHostKey) -> Result<()> {
-    match herdr_ssh::KnownHosts::new(&key.known_hosts).trust(&key.target, &key.keys) {
+    match herdr_ssh::KnownHosts::new(&key.known_hosts).trust(&key.target.pin_name(), &key.keys) {
         Ok(()) => {
             tracing::info!(category = "host_key", "trusted a new host key");
             Ok(())
@@ -83,7 +83,7 @@ pub fn changed_host_key(target: &str) -> Result<Option<HostKeyChange>> {
     let parsed = in_process::parse(target)?;
     let known_hosts = in_process::known_hosts_path()?;
     let pins = herdr_ssh::KnownHosts::new(&known_hosts)
-        .pins(&parsed)
+        .pins(&parsed.pin_name())
         .map_err(in_process::Error::Ssh)?;
     let Pins::Keys(pinned) = &pins else {
         return Ok(None);
@@ -106,7 +106,7 @@ pub fn changed_host_key(target: &str) -> Result<Option<HostKeyChange>> {
 /// background thread. A concurrent change refuses the stale confirmation.
 pub fn forget_host_key(change: &HostKeyChange) -> Result<()> {
     herdr_ssh::KnownHosts::new(&change.offered.known_hosts)
-        .forget_if_matches(&change.offered.target, &change.pins)
+        .forget_if_matches(&change.offered.target.pin_name(), &change.pins)
         .map_err(in_process::Error::Ssh)?;
     tracing::info!(category = "host_key", "forgot a host's pinned keys");
     Ok(())

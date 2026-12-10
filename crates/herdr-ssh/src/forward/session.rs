@@ -76,6 +76,14 @@ pub(super) async fn run(
         End::Connect(failure) | End::Lost(failure) => {
             tracing::info!(category = "ssh", ?failure, "ssh forward ended");
         }
+        End::Jump { leg, failure } => {
+            tracing::info!(
+                category = "ssh",
+                leg,
+                ?failure,
+                "ssh forward ended at a jump"
+            );
+        }
     }
     // Recorded before the waiting requests go, so a caller that finds its
     // answer gone reads why.
@@ -93,20 +101,23 @@ async fn serve(
     started: &mut Started,
     requests: &mut Receiver<Open>,
 ) -> End {
-    if let Err(failure) = exec::connect(login, controls, signers, started).await {
-        return match failure {
-            Failure::Cancelled => End::Stopped,
-            failure => End::Connect(failure),
+    let jumps = login.jumps.len();
+    if let Err(ended) = exec::connect(login, controls, signers, started).await {
+        return match exec::attribute(started, ended, jumps).await {
+            exec::Ended::Destination(Failure::Cancelled) => End::Stopped,
+            exec::Ended::Destination(failure) => End::Connect(failure),
+            exec::Ended::Jump { leg, failure } => End::Jump { leg, failure },
         };
     }
-    let Started {
-        session,
-        helpers,
-        transport,
-        ..
-    } = started;
-    // `connect` keeps both whenever it succeeds.
-    let (Some(session), Some(transport)) = (session.as_mut(), transport.clone()) else {
+    let Started { legs, helpers } = &mut *started;
+    // `connect` keeps the destination's session and transport whenever it
+    // succeeds.
+    let Some(destination) = legs.last_mut() else {
+        return End::Connect(Failure::Protocol);
+    };
+    let (Some(session), Some(transport)) =
+        (destination.session.as_mut(), destination.transport.clone())
+    else {
         return End::Connect(Failure::Protocol);
     };
     let carried = carry(
@@ -118,14 +129,16 @@ async fn serve(
         controls.deadlines.setup,
     )
     .await;
-    match carried {
-        Carried::Stopped => End::Stopped,
-        Carried::Lost(hint) => End::Lost(
-            exec::session_error(session)
-                .await
-                .or(hint)
-                .unwrap_or(Failure::Unreachable),
-        ),
+    let failure = match carried {
+        Carried::Stopped => return End::Stopped,
+        Carried::Lost(hint) => exec::session_error(session)
+            .await
+            .or(hint)
+            .unwrap_or(Failure::Unreachable),
+    };
+    match exec::attribute(started, exec::Ended::Destination(failure), jumps).await {
+        exec::Ended::Destination(failure) => End::Lost(failure),
+        exec::Ended::Jump { leg, failure } => End::Jump { leg, failure },
     }
 }
 

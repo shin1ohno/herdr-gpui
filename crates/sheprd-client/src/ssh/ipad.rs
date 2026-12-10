@@ -6,7 +6,7 @@
 //!
 //! Pure functions only, so they run in this crate's tests on any Unix host.
 use super::{HostProbe, SshFailure};
-use herdr_ssh::{Failure, TunnelExit};
+use herdr_ssh::{Failure, JumpFailure, TunnelExit};
 
 /// A working Herdr 1 remains the preferred path. When it cannot connect,
 /// discover Herdr 2 without losing whether Herdr 1 needs an update.
@@ -59,12 +59,26 @@ pub(super) fn ssh_failure(failure: Failure) -> SshFailure {
     }
 }
 
+/// A jump host's failure (C2.10, provisional until F2 maps it to its own
+/// error): the jump's own session as any host's, the channel to the next
+/// host as no SSH class. No path here builds a route yet.
+pub(super) fn jump_failure(failure: JumpFailure) -> SshFailure {
+    match failure {
+        JumpFailure::Session(failure) => ssh_failure(failure),
+        JumpFailure::ChannelRefused
+        | JumpFailure::ChannelTimeout
+        | JumpFailure::NextUnreachable
+        | JumpFailure::Prohibited => SshFailure::Other,
+    }
+}
+
 /// Why a tunnel closed before its bridge was ready. A remote program's exit
 /// is read only by its status: 127 is the bridge script finding no Herdr,
 /// as on the desktop, and anything else names no SSH class.
 pub(super) fn exit_failure(exit: &TunnelExit) -> SshFailure {
     match exit {
         TunnelExit::Ssh(failure) => ssh_failure(*failure),
+        TunnelExit::Jump { failure, .. } => jump_failure(*failure),
         TunnelExit::Remote {
             exit_status: Some(127),
             ..

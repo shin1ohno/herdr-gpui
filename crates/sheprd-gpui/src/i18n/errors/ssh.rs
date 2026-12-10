@@ -1,9 +1,9 @@
-//! iPad's in-process SSH, `herdr_ssh::Failure`, `herdr_ssh::Error`, and
-//! `herdr_ssh::forward::Error`: `error-ssh.ftl`.
+//! iPad's in-process SSH, `herdr_ssh::Failure`, `herdr_ssh::JumpFailure`,
+//! `herdr_ssh::Error`, and `herdr_ssh::forward::Error`: `error-ssh.ftl`.
 
 use super::Localize;
 use crate::i18n::fl;
-use herdr_ssh::{Error, Failure, forward};
+use herdr_ssh::{Error, Failure, JumpFailure, forward};
 
 impl Localize for Failure {
     fn localize(&self) -> String {
@@ -21,6 +21,20 @@ impl Localize for Failure {
     }
 }
 
+impl Localize for JumpFailure {
+    fn localize(&self) -> String {
+        match self {
+            // keep-sorted start
+            Self::ChannelRefused => fl!("error-ssh-jump-channel-refused"),
+            Self::ChannelTimeout => fl!("error-ssh-jump-channel-timeout"),
+            Self::NextUnreachable => fl!("error-ssh-jump-next-unreachable"),
+            Self::Prohibited => fl!("error-ssh-jump-prohibited"),
+            Self::Session(failure) => failure.localize(),
+            // keep-sorted end
+        }
+    }
+}
+
 impl Localize for Error {
     fn localize(&self) -> String {
         match self {
@@ -29,12 +43,22 @@ impl Localize for Error {
             Self::Forward(error) => error.localize(),
             // The reasons and operations are `herdr-ssh`'s own words, kept as
             // they are.
+            Self::InvalidAlias { reason } => fl!("error-ssh-invalid-alias", reason = *reason),
             Self::InvalidClientKey { reason } => {
                 fl!("error-ssh-invalid-client-key", reason = *reason)
             }
+            Self::InvalidRoute { reason } => fl!("error-ssh-invalid-route", reason = *reason),
             Self::InvalidTarget { reason } => fl!("error-ssh-invalid-target", reason = *reason),
             // The system's own words.
             Self::Io(error) => error.to_string(),
+            // Jumps are counted from 1, as the user lists them.
+            Self::Jump { leg, failure } => {
+                fl!(
+                    "error-ssh-jump",
+                    jump = leg.saturating_add(1),
+                    failure = failure.localize()
+                )
+            }
             Self::KnownHosts { operation, .. } => {
                 fl!("error-ssh-known-hosts", operation = *operation)
             }
@@ -61,6 +85,13 @@ impl Localize for forward::Error {
             Self::InvalidPort => fl!("error-ssh-forward-invalid-port"),
             // The system's own words.
             Self::Io(error) => error.to_string(),
+            Self::Jump { leg, failure } => {
+                fl!(
+                    "error-ssh-forward-jump",
+                    jump = leg.saturating_add(1),
+                    failure = failure.localize()
+                )
+            }
             Self::NotLoopback => fl!("error-ssh-forward-not-loopback"),
             Self::PortClosed => fl!("error-ssh-forward-port-closed"),
             Self::Prohibited => fl!("error-ssh-forward-prohibited"),
