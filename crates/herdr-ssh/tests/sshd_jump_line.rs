@@ -203,6 +203,15 @@ fn ft16_what_the_jump_line_allows() -> Result<()> {
         service.local_addr()?.port()
     ))?;
     let line = jump_line(&key, &[&listed, &second])?;
+    // The answers below are this sshd's; `-V` names its version (stderr).
+    let version =
+        std::process::Command::new(std::env::var_os("HERDR_TEST_SSHD").unwrap_or_default())
+            .arg("-V")
+            .output()?;
+    eprintln!(
+        "L1 sshd -V: {}",
+        String::from_utf8_lossy(&version.stderr).trim()
+    );
     eprintln!(
         "L1 jump line options: {}",
         line.split(' ').next().unwrap_or("")
@@ -376,10 +385,12 @@ fn ft14b_the_longest_accepted_line_authenticates() -> Result<()> {
     let host = Sshd::start(&key.authorized_keys_line(COMMENT), "ed25519")?;
     let target = target_of(&host)?;
     // Pad with entries (198.18.0.0/15, never routed) until one more would
-    // pass the limit.
+    // pass the limit. About 200 fit; the bound keeps a missing length check
+    // from running on.
     let mut set = BTreeSet::from([PermitOpen::to(&target)]);
     let mut line = key.jump_line(COMMENT, &PermitSet::new(set.clone()).unwrap())?;
-    for n in 0u32.. {
+    let mut refused = false;
+    for n in 0u32..1_000 {
         let pad = Target::parse(&format!(
             "u@198.18.{}.{}:{}",
             n / 256 % 256,
@@ -399,10 +410,12 @@ fn ft14b_the_longest_accepted_line_authenticates() -> Result<()> {
                     set.len(),
                     line.len()
                 );
+                refused = true;
                 break;
             }
         }
     }
+    ensure!(refused, "jump_line accepted {} bytes", line.len());
     ensure!(
         line.len() <= JUMP_LINE_LIMIT && line.len() + 40 > JUMP_LINE_LIMIT,
         "{}",

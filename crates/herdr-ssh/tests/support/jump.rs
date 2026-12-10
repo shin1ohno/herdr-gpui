@@ -111,15 +111,32 @@ pub fn lines_after(server: &Sshd, skip: usize) -> Vec<String> {
 /// Waits until `server`'s log has a line containing `needle`; sshd writes
 /// some lines only as the connection ends.
 pub fn wait_for_log(server: &Sshd, needle: &str) -> bool {
+    wait_for_count(server, needle, 1)
+}
+
+/// Waits until `server`'s log has at least `at_least` lines containing
+/// `needle`.
+pub fn wait_for_count(server: &Sshd, needle: &str, at_least: usize) -> bool {
     let started = Instant::now();
     while started.elapsed() < DEADLINE {
-        if count(server, needle) > 0 {
+        if count(server, needle) >= at_least {
             return true;
         }
         thread::sleep(Duration::from_millis(50));
     }
     false
 }
+
+/// The TCP connections `server` has logged so far. The fixture's readiness
+/// probe is one of them (it closes before key exchange), so this waits for
+/// its line first and a later count above this one is a new connection.
+pub fn connections(server: &Sshd) -> usize {
+    wait_for_log(server, CONNECTION);
+    count(server, CONNECTION)
+}
+
+/// sshd's line for each accepted TCP connection.
+pub const CONNECTION: &str = "Connection from";
 
 /// A TCP relay in front of a private sshd that the test can cut, as a
 /// network that goes away (killing a listening sshd would leave its

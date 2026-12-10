@@ -136,15 +136,17 @@ fn a_line_over_the_limit_is_refused() {
             bytes: JUMP_LINE_LIMIT + 1
         })
     );
-    // Entries count toward the limit as the comment does.
+    // Entries count toward the limit as the comment does. About 200 fit;
+    // the bound keeps a missing length check from running on.
     let mut many = BTreeSet::new();
     let mut port = 1;
-    while key
-        .jump_line(
-            "ipad",
-            &PermitSet::new(many.clone()).unwrap_or_else(|| permits.clone()),
-        )
-        .is_ok()
+    while port < 1_000
+        && key
+            .jump_line(
+                "ipad",
+                &PermitSet::new(many.clone()).unwrap_or_else(|| permits.clone()),
+            )
+            .is_ok()
     {
         many.insert(permit(&format!("a@host-{port}.example:{port}")));
         port += 1;

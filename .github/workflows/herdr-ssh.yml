@@ -25,17 +25,19 @@ jobs:
       # The opt-in tests against a private OpenSSH sshd (`just test-ssh`):
       # each starts its own sshd on its own port, host key, and
       # authorized_keys, and stops only that child.
+      # Runs after a failed unit-test step too, and past a failing test
+      # binary, so one run shows every failing layer; the job still fails.
       - name: herdr-ssh against a private sshd
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
           HERDR_TEST_SSHD: /usr/sbin/sshd
           HERDR_TEST_SSH_KEYGEN: /usr/bin/ssh-keygen
         # `--show-output` keeps the live probes' answers (L1-L3) and the
         # route timings in the log.
         run: >-
-          cargo test --locked -p herdr-ssh --features integration-test
-          --test sshd --test sshd_forward --test sshd_route
-          --test sshd_jump_line -- --ignored --show-output
+          cargo test --locked --no-fail-fast -p herdr-ssh
+          --features integration-test --test sshd --test sshd_forward
+          --test sshd_route --test sshd_jump_line -- --ignored --show-output
       # rustdoc checks compile_fail error codes only on nightly, so R10's
       # E0451 is checked with rustc directly.
       - run: bash crates/herdr-ssh/scripts/check-receipt-forgery.sh

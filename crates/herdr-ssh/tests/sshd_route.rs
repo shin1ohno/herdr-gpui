@@ -30,8 +30,8 @@ use herdr_ssh::{
     forward::Destination,
 };
 use jump::{
-    COMMENT, Cuttable, DEADLINE, count, jump_line, median, pins_of, route, run_via, software_key,
-    target_of, target_on, wait_for_log,
+    COMMENT, CONNECTION, Cuttable, DEADLINE, connections, count, jump_line, median, pins_of, route,
+    run_via, software_key, target_of, target_on, wait_for_count,
 };
 use sshd::Sshd;
 
@@ -117,6 +117,7 @@ fn ft3_a_wrong_pin_stops_the_route_before_any_user_or_signature() -> Result<()> 
     let wrong = pins_of(&target_of(&other)?)?;
 
     // A wrong pin for J: nothing reaches T, and J sees no user or signature.
+    let before = connections(&host);
     let wrong_jump = Route::through(vec![Leg::pinned(jump_target.clone(), &wrong)?])?;
     let (_, exit) = run_via(&wrong_jump, &target, &key, &wrong, "true")?;
     // The logs are the rule; the exit is its report, so they come first.
@@ -126,7 +127,7 @@ fn ft3_a_wrong_pin_stops_the_route_before_any_user_or_signature() -> Result<()> 
         jump.log()
     );
     ensure!(
-        count(&host, "Connection from") == 0,
+        count(&host, CONNECTION) == before,
         "T was reached behind a refused J:\n{}",
         host.log()
     );
@@ -142,7 +143,7 @@ fn ft3_a_wrong_pin_stops_the_route_before_any_user_or_signature() -> Result<()> 
     let through_jump = Route::through(vec![Leg::pinned(jump_target, &jump_pins)?])?;
     let (_, exit) = run_via(&through_jump, &target, &key, &wrong, "true")?;
     ensure!(
-        wait_for_log(&host, "Connection from"),
+        wait_for_count(&host, CONNECTION, before + 1),
         "positive control: T was never reached:\n{}",
         host.log()
     );
@@ -264,6 +265,7 @@ fn ft6_scan_via_never_authenticates_at_the_destination() -> Result<()> {
     let jump = Sshd::start(&jump_line(&key, &[&target])?, "ed25519")?;
     let route = route(&[&target_of(&jump)?])?;
     let stop = AtomicBool::new(false);
+    let before = connections(&host);
     let Scan::New(keys) = herdr_ssh::scan_via(&route, &target, &Pins::None, &key, &stop)? else {
         bail!("an unpinned destination must be new");
     };
@@ -274,8 +276,8 @@ fn ft6_scan_via_never_authenticates_at_the_destination() -> Result<()> {
     let changed = herdr_ssh::scan_via(&route, &target, &wrong, &key, &stop)?;
     ensure!(matches!(changed, Scan::Changed { .. }), "{changed:?}");
     ensure!(
-        wait_for_log(&host, "Connection from"),
-        "positive control: T was never reached:\n{}",
+        wait_for_count(&host, CONNECTION, before + 3),
+        "positive control: the three scans did not reach T:\n{}",
         host.log()
     );
     ensure!(auth_lines(&host) == 0, "{}", host.log());
