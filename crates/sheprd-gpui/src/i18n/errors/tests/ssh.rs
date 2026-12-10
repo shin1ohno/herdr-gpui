@@ -1,7 +1,7 @@
 //! iPad's in-process SSH. `herdr-ssh` is plain Rust, so its messages are
 //! checked on every Unix host, not only where iPadOS builds run tests.
 use super::*;
-use herdr_ssh::{Error, Failure, forward};
+use herdr_ssh::{Error, Failure, JumpFailure, forward};
 use std::io;
 
 #[test]
@@ -34,8 +34,33 @@ fn every_ssh_error_has_a_message() {
         },
         Error::PinnedMeanwhile,
         Error::Forward(forward::Error::Prohibited),
+        Error::InvalidAlias {
+            reason: "the alias is empty",
+        },
+        Error::InvalidRoute {
+            reason: "a route has at most 3 jump hosts",
+        },
+        Error::Jump {
+            leg: 0,
+            failure: JumpFailure::Prohibited,
+        },
+        Error::Jump {
+            leg: 2,
+            failure: JumpFailure::Session(Failure::HostKeyChanged),
+        },
     ]);
     assert_verbatim(&[Error::Io(io::Error::other("disk on fire"))]);
+}
+
+#[test]
+fn every_jump_failure_has_a_message() {
+    assert_localized(&[
+        JumpFailure::ChannelRefused,
+        JumpFailure::ChannelTimeout,
+        JumpFailure::NextUnreachable,
+        JumpFailure::Prohibited,
+        JumpFailure::Session(Failure::Auth),
+    ]);
 }
 
 #[test]
@@ -51,6 +76,10 @@ fn every_forward_error_has_a_message() {
         forward::Error::Refused,
         forward::Error::Stopped,
         forward::Error::Timeout,
+        forward::Error::Jump {
+            leg: 1,
+            failure: JumpFailure::NextUnreachable,
+        },
     ]);
     assert_verbatim(&[forward::Error::Io(io::Error::other("disk on fire"))]);
 }

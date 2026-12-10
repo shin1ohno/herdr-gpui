@@ -34,3 +34,11 @@ required-features = ["integration-test"]
 [[test]]
 name              = "sshd_forward"
 required-features = ["integration-test"]
+
+[[test]]
+name              = "sshd_jump_line"
+required-features = ["integration-test"]
+
+[[test]]
+name              = "sshd_route"
+required-features = ["integration-test"]

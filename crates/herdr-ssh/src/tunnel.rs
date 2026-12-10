@@ -1,5 +1,6 @@
-//! Running a command on a host and exposing its standard streams as a socket
-//! pair, and scanning a host's key without authenticating.
+//! Running a command on a host, directly or through jump hosts, and exposing
+//! its standard streams as a socket pair; and scanning a host's key without
+//! authenticating there.
 
 use std::{
     os::unix::net::UnixStream,
@@ -13,15 +14,13 @@ use std::{
 
 use russh::client;
 
-#[cfg(test)]
-use crate::hooks::Mutant;
 use crate::{
-    ClientKey, Failure, HostKey, Pins, Result, Target,
+    ClientKey, Failure, HostKey, JumpFailure, Leg, Pins, Result, Route, Target,
     classify::classify,
     config::{self, CONNECT_DEADLINE},
     exec::{self, Controls, Deadlines, Login, Request},
     handler::{self, Client, Offered, OfferedSlot},
-    hooks::Hooks,
+    hooks::{Hooks, Mutant},
     runtime,
     teardown::{self, StopSignal, Teardown, TeardownSlot, TunnelId},
 };
@@ -49,23 +48,98 @@ pub fn scan(target: &Target, pins: &Pins, stop: &AtomicBool) -> Result<Scan> {
         return Err(Failure::Cancelled.into());
     }
     let handle = runtime::handle()?;
-    let pins = match pins {
-        Pins::None => Vec::new(),
-        Pins::Keys(keys) => keys.clone(),
-    };
+    let pins = pin_list(pins);
     let target = target.clone();
-    let (sender, receiver) = mpsc::sync_channel(1);
+    let (sender, receiver) = mpsc::sync_channel::<Result<Scan>>(1);
     let task = handle.spawn(async move {
         // The receiver is gone only when the caller stopped waiting.
-        let _ = sender.send(scan_host(&target, pins).await);
+        let _ = sender.send(scan_host(&target, pins).await.map_err(Into::into));
     });
+    wait_scan(&task, &receiver, stop)
+}
+
+/// [`scan`] through `route`'s jumps: each jump is connected and
+/// authenticated as for [`exec_via`], with `key`, and `target`'s key is then
+/// read over a `direct-tcpip` channel of the last jump, without
+/// authenticating at `target`. A jump's failure is [`crate::Error::Jump`].
+/// With [`Route::direct`] this is [`scan`], and `key` is not used.
+pub fn scan_via(
+    route: &Route,
+    target: &Target,
+    pins: &Pins,
+    key: &ClientKey,
+    stop: &AtomicBool,
+) -> Result<Scan> {
+    scan_via_with(
+        route,
+        target,
+        pins,
+        key,
+        stop,
+        Deadlines::default(),
+        Hooks::default(),
+    )
+}
+
+/// [`scan_via`] with its deadlines and test hooks.
+pub(crate) fn scan_via_with(
+    route: &Route,
+    target: &Target,
+    pins: &Pins,
+    key: &ClientKey,
+    stop: &AtomicBool,
+    deadlines: Deadlines,
+    hooks: Hooks,
+) -> Result<Scan> {
+    if route.jumps().is_empty() {
+        return scan(target, pins, stop);
+    }
+    route.check_destination(target)?;
+    if stop.load(Ordering::Acquire) {
+        return Err(Failure::Cancelled.into());
+    }
+    let handle = runtime::handle()?;
+    let pins = pin_list(pins);
+    let jumps = route.jumps().to_vec();
+    let key = key.clone();
+    let target = target.clone();
+    // The caller's flag stops the scan by aborting its task, as for a
+    // direct scan; the signal here is never raised.
+    let controls = Controls {
+        stop: Arc::new(StopSignal::default()),
+        teardown: Arc::new(TeardownSlot::default()),
+        deadlines,
+        hooks,
+    };
+    let (sender, receiver) = mpsc::sync_channel::<Result<Scan>>(1);
+    let task = handle.spawn(async move {
+        let scanned = exec::scan(&jumps, &key, &target, pins, &controls).await;
+        // The receiver is gone only when the caller stopped waiting.
+        let _ = sender.send(scanned.map_err(Into::into));
+    });
+    wait_scan(&task, &receiver, stop)
+}
+
+fn pin_list(pins: &Pins) -> Vec<HostKey> {
+    match pins {
+        Pins::None => Vec::new(),
+        Pins::Keys(keys) => keys.clone(),
+    }
+}
+
+/// Waits for a scan's task, looking at `stop` every [`STOP_POLL`].
+fn wait_scan(
+    task: &tokio::task::JoinHandle<()>,
+    receiver: &mpsc::Receiver<Result<Scan>>,
+    stop: &AtomicBool,
+) -> Result<Scan> {
     loop {
         if stop.load(Ordering::Acquire) {
             task.abort();
             return Err(Failure::Cancelled.into());
         }
         match receiver.recv_timeout(STOP_POLL) {
-            Ok(result) => return result.map_err(Into::into),
+            Ok(result) => return result,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err(Failure::Protocol.into()),
         }
@@ -100,8 +174,12 @@ async fn scan_host(target: &Target, pins: Vec<HostKey>) -> Result<Scan, Failure>
 /// How a tunnel ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TunnelExit {
-    /// The SSH layer failed before or during the command.
+    /// The SSH layer failed at the destination before or during the
+    /// command, or the caller cancelled (`Ssh(Cancelled)`).
     Ssh(Failure),
+    /// The route failed at jump `leg` (0 is the jump this device connects
+    /// to): the lowest leg that failed or ended (C2.3).
+    Jump { leg: usize, failure: JumpFailure },
     /// The remote command ended. `stderr_tail` is at most the last 4 KiB the
     /// command wrote to standard error; it describes the remote program and
     /// never decides an SSH failure class.
@@ -216,8 +294,34 @@ pub fn exec(
     )
 }
 
-/// [`exec`] with its deadlines and test hooks. Every `Err` it returns comes
-/// before the tunnel's task is spawned, so nothing reached the host.
+/// [`exec`] through `route`'s jumps (C2.2): each leg's key is checked
+/// against its own pins before anything is sent there, and the device key
+/// signs at each leg as that leg's own user. A jump opens only the
+/// `direct-tcpip` channel to the next leg; the command runs at `target`. A
+/// failure at a jump ends the stream and is [`TunnelExit::Jump`].
+///
+/// A destination whose host and port are a jump's is
+/// [`crate::Error::InvalidRoute`]; with [`Pins::None`] nothing is connected,
+/// as for [`exec`].
+pub fn exec_via(
+    route: &Route,
+    target: &Target,
+    key: &ClientKey,
+    pins: &Pins,
+    command: &str,
+) -> Result<(UnixStream, Tunnel)> {
+    start_via(
+        route,
+        target,
+        key,
+        pins,
+        command,
+        Deadlines::default(),
+        Hooks::default(),
+    )
+}
+
+/// [`exec`] with its deadlines and test hooks.
 pub(crate) fn start(
     target: &Target,
     key: &ClientKey,
@@ -226,12 +330,34 @@ pub(crate) fn start(
     deadlines: Deadlines,
     hooks: Hooks,
 ) -> Result<(UnixStream, Tunnel)> {
-    let pins = match pins {
-        Pins::Keys(keys) if !keys.is_empty() => keys.clone(),
+    start_via(
+        &Route::direct(),
+        target,
+        key,
+        pins,
+        command,
+        deadlines,
+        hooks,
+    )
+}
+
+/// [`exec_via`] with its deadlines and test hooks. Every `Err` it returns
+/// comes before the tunnel's task is spawned, so nothing reached any host.
+pub(crate) fn start_via(
+    route: &Route,
+    target: &Target,
+    key: &ClientKey,
+    pins: &Pins,
+    command: &str,
+    deadlines: Deadlines,
+    hooks: Hooks,
+) -> Result<(UnixStream, Tunnel)> {
+    route.check_destination(target)?;
+    let destination = match pins {
+        Pins::Keys(keys) if !keys.is_empty() => Leg::pinned(target.clone(), pins)?,
         Pins::Keys(_) | Pins::None => {
-            #[cfg(test)]
             if hooks.removes(Mutant::ConnectBeforePinCheck) {
-                connect_anyway(target);
+                connect_anyway(route.first_hop(target));
             }
             return Err(Failure::HostKeyUnknown.into());
         }
@@ -248,9 +374,9 @@ pub(crate) fn start(
     };
     let request = Request {
         login: Login {
-            target: target.clone(),
+            jumps: route.jumps().to_vec(),
+            destination,
             key: key.clone(),
-            pins,
         },
         command: command.to_owned(),
     };
@@ -286,10 +412,10 @@ pub(crate) fn start(
     ))
 }
 
-/// R9's mutant: what `exec` would do if it checked the pins only after
-/// reaching the host.
+/// R9's mutant: what `exec`, or `Leg::pinned`, would do if it checked the
+/// pins only after reaching the host.
 #[cfg(test)]
-fn connect_anyway(target: &Target) {
+pub(crate) fn connect_anyway(target: &Target) {
     let address = (target.host.clone(), target.port);
     if let Ok(handle) = runtime::handle() {
         handle.spawn(async move {
@@ -297,6 +423,10 @@ fn connect_anyway(target: &Target) {
         });
     }
 }
+
+/// Outside tests no mutant is ever set, so this is never called.
+#[cfg(not(test))]
+pub(crate) fn connect_anyway(_target: &Target) {}
 
 #[cfg(test)]
 mod tests;

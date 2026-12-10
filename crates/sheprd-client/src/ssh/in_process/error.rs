@@ -29,7 +29,10 @@ impl Error {
             Self::DeviceKey(_) => io::ErrorKind::PermissionDenied,
             Self::ProcessUnsupported => io::ErrorKind::Unsupported,
             Self::Ssh(
-                herdr_ssh::Error::InvalidTarget { .. } | herdr_ssh::Error::InvalidClientKey { .. },
+                herdr_ssh::Error::InvalidAlias { .. }
+                | herdr_ssh::Error::InvalidClientKey { .. }
+                | herdr_ssh::Error::InvalidRoute { .. }
+                | herdr_ssh::Error::InvalidTarget { .. },
             ) => io::ErrorKind::InvalidInput,
             Self::Ssh(
                 herdr_ssh::Error::KnownHosts { source, .. } | herdr_ssh::Error::Io(source),
@@ -37,9 +40,11 @@ impl Error {
             Self::Ssh(herdr_ssh::Error::Forward(herdr_ssh::forward::Error::Io(source))) => {
                 source.kind()
             }
-            Self::Ssh(herdr_ssh::Error::Failure(_) | herdr_ssh::Error::Forward(_)) => {
-                io::ErrorKind::NotConnected
-            }
+            Self::Ssh(
+                herdr_ssh::Error::Failure(_)
+                | herdr_ssh::Error::Forward(_)
+                | herdr_ssh::Error::Jump { .. },
+            ) => io::ErrorKind::NotConnected,
             Self::Ssh(herdr_ssh::Error::PinnedMeanwhile) => io::ErrorKind::PermissionDenied,
             Self::StateDir => io::ErrorKind::NotFound,
         }

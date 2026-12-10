@@ -15,7 +15,7 @@ fn refused(text: &str) -> &'static str {
 }
 
 fn name(text: &str) -> String {
-    Target::parse(text).unwrap().known_hosts_name()
+    Target::parse(text).unwrap().pin_name().as_str().to_owned()
 }
 
 #[test]

@@ -16,7 +16,10 @@ use tracing::{
 };
 
 use super::*;
-use crate::test_host::{Behavior, TestHost};
+use crate::{
+    Leg, Route,
+    test_host::{Behavior, TestHost},
+};
 
 static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -143,6 +146,65 @@ fn r11_logs_carry_no_private_value() {
 fn r11_logging_the_target_is_caught() {
     assert_eq!(
         r11_check(Some(Mutant::LogTarget), "r11-sentinel-mutant"),
+        Err(Violation::PrivateValueLogged)
+    );
+}
+
+/// FT-11: a routed tunnel's events name no jump's user or address either,
+/// whether the route succeeds or fails at its jump. Only the jumps' values
+/// are checked, so the mutant is caught only if it reaches the jumps.
+fn ft11_check(mutant: Option<Mutant>, user: &str) -> Result<(), Violation> {
+    let before = teardown_lines(&captured());
+    let host = TestHost::start(Behavior::Exit {
+        stdout: b"ok".to_vec(),
+        status: 0,
+    });
+    let jumps = [
+        TestHost::start(Behavior::Silent),
+        TestHost::start(Behavior::ProhibitForwarding),
+    ];
+    let mut addresses = Vec::new();
+    for (index, jump) in jumps.iter().enumerate() {
+        let address = format!("{user}@127.0.0.1:{}", jump.port);
+        let leg =
+            Leg::pinned(Target::parse(&address).map_err(fixture)?, &jump.pins).map_err(fixture)?;
+        addresses.push(address);
+        let mut run = start_watched_via(
+            &Route::through(vec![leg]).map_err(fixture)?,
+            &target(host.port),
+            &host.pins,
+            watched_key(62 + u8::try_from(index).map_err(fixture)?, None),
+            "routed-log",
+            Deadlines::default(),
+            removing(mutant),
+        );
+        run.stream.read_to_end(&mut Vec::new()).map_err(fixture)?;
+        let _ = receipt(&run.tunnel)?;
+    }
+    let lines = captured();
+    // Positive control: the capture saw this test's teardowns.
+    if teardown_lines(&lines) < before + 2 {
+        return Err(fixture("the teardown events were not captured"));
+    }
+    for line in &lines {
+        for value in std::iter::once(user).chain(addresses.iter().map(String::as_str)) {
+            if line.contains(value) {
+                return Err(Violation::PrivateValueLogged);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ft11_routed_logs_carry_no_jump_value() {
+    holds(ft11_check(None, "ft11-sentinel-plain"));
+}
+
+#[test]
+fn ft11_logging_a_jump_is_caught() {
+    assert_eq!(
+        ft11_check(Some(Mutant::LogTarget), "ft11-sentinel-mutant"),
         Err(Violation::PrivateValueLogged)
     );
 }

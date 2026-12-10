@@ -51,8 +51,8 @@ fn private_sshd_scan_trust_exec_and_refused_key() -> Result<()> {
         !keys.is_empty(),
         "scan must return a fingerprint to approve"
     );
-    hosts.trust(&target, &keys)?;
-    let pins = hosts.pins(&target)?;
+    hosts.trust(&target.pin_name(), &keys)?;
+    let pins = hosts.pins(&target.pin_name())?;
     ensure!(herdr_ssh::scan(&target, &pins, &stop)? == Scan::Trusted);
     let (mut stream, tunnel) = herdr_ssh::exec(
         &target,
@@ -93,10 +93,14 @@ fn private_sshd_rsa_host_uses_sha2() -> Result<()> {
     };
     ensure!(keys.iter().all(|key| key.algorithm() == "ssh-rsa"));
     let hosts = KnownHosts::new(server.directory().join("known_hosts"));
-    hosts.trust(&target, &keys)?;
+    hosts.trust(&target.pin_name(), &keys)?;
     // The client's allow-list has only rsa-sha2-512/256 for these pins.
-    let (mut stream, tunnel) =
-        herdr_ssh::exec(&target, &key, &hosts.pins(&target)?, "printf rsa-sha2")?;
+    let (mut stream, tunnel) = herdr_ssh::exec(
+        &target,
+        &key,
+        &hosts.pins(&target.pin_name())?,
+        "printf rsa-sha2",
+    )?;
     stream.set_read_timeout(Some(DEADLINE))?;
     let mut output = Vec::new();
     stream.read_to_end(&mut output)?;

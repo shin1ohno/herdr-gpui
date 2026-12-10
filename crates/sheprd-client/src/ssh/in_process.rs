@@ -159,6 +159,9 @@ pub fn run_ssh_command(
             herdr_ssh::TunnelExit::Ssh(failure) => {
                 Err(super::Error::Refused(ipad::ssh_failure(failure)).into())
             }
+            herdr_ssh::TunnelExit::Jump { failure, .. } => {
+                Err(super::Error::Refused(ipad::jump_failure(failure)).into())
+            }
         };
     }
 }
@@ -173,7 +176,9 @@ pub fn run_ssh_command(
 pub fn forward_connect(target: &str) -> Result<herdr_ssh::Forward> {
     validate_target(target)?;
     let target = parse(target)?;
-    let pins = known_hosts()?.pins(&target).map_err(Error::Ssh)?;
+    let pins = known_hosts()?
+        .pins(&target.pin_name())
+        .map_err(Error::Ssh)?;
     if pins == Pins::None {
         tracing::warn!(category = "ssh", "host has no trusted key");
         return Err(super::Error::Refused(SshFailure::HostKey).into());
@@ -189,7 +194,9 @@ pub fn forward_connect(target: &str) -> Result<herdr_ssh::Forward> {
 /// file: call it off the UI thread.
 fn spawn(target: &str, remote_command: &str) -> Result<(Stream, Tunnel)> {
     let target = parse(target)?;
-    let pins = known_hosts()?.pins(&target).map_err(Error::Ssh)?;
+    let pins = known_hosts()?
+        .pins(&target.pin_name())
+        .map_err(Error::Ssh)?;
     if pins == Pins::None {
         tracing::warn!(category = "ssh", "host has no trusted key");
         return Err(super::Error::Refused(SshFailure::HostKey).into());

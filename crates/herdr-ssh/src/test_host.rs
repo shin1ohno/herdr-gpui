@@ -238,8 +238,9 @@ impl server::Handler for Peer {
         Ok(())
     }
 
-    /// Connects to `port_to_connect` on this machine's loopback and relays,
-    /// as sshd does; a closed port is refused as `ConnectFailed`.
+    /// Connects to `port_to_connect` on this machine's loopback, named
+    /// `localhost` or `127.0.0.1`, and relays, as sshd does; a closed port is
+    /// refused as `ConnectFailed`.
     async fn channel_open_direct_tcpip(
         &mut self,
         channel: Channel<server::Msg>,
@@ -251,7 +252,9 @@ impl server::Handler for Peer {
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
         self.seen.direct_tcpip.fetch_add(1, Ordering::SeqCst);
-        if matches!(self.behavior, Behavior::ProhibitForwarding) || host_to_connect != "localhost" {
+        // A route's next leg is named by its target's host, 127.0.0.1 here.
+        let loopback = matches!(host_to_connect, "localhost" | "127.0.0.1");
+        if matches!(self.behavior, Behavior::ProhibitForwarding) || !loopback {
             reply
                 .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
                 .await;

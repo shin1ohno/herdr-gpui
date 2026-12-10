@@ -56,6 +56,18 @@ impl Remote {
             )),
             Err(error) => match tunnel.wait_exit(Duration::ZERO) {
                 Some(herdr_ssh::TunnelExit::Ssh(failure)) => Err(super::Error::Ssh(failure)),
+                // No route reaches here before sheprd-client builds one (F2); a
+                // jump's own session reads as the host's, its channel as a
+                // failed connection.
+                Some(herdr_ssh::TunnelExit::Jump { failure, .. }) => {
+                    Err(super::Error::Ssh(match failure {
+                        herdr_ssh::JumpFailure::Session(failure) => failure,
+                        herdr_ssh::JumpFailure::ChannelRefused
+                        | herdr_ssh::JumpFailure::ChannelTimeout
+                        | herdr_ssh::JumpFailure::NextUnreachable
+                        | herdr_ssh::JumpFailure::Prohibited => herdr_ssh::Failure::Protocol,
+                    }))
+                }
                 Some(herdr_ssh::TunnelExit::Remote { exit_status, .. }) => {
                     Err(super::Error::RemoteCommand { exit_status })
                 }

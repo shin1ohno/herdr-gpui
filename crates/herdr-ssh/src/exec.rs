@@ -1,39 +1,45 @@
-//! One exec tunnel on the runtime: connect, authenticate, open a session
-//! channel, run the command, pump its standard streams, and end the local
-//! SSH work so that a [`TeardownReceipt`](crate::TeardownReceipt) can vouch
-//! for it (`close`). Connecting, authenticating, and the teardown are shared
-//! with `forward`, so both kinds of connection keep one policy.
+//! One exec tunnel on the runtime: connect every leg of its route,
+//! authenticate, open a session channel at the destination, run the
+//! command, pump its standard streams, and end the local SSH work so that a
+//! [`TeardownReceipt`](crate::TeardownReceipt) can vouch for it (`close`).
+//! Connecting a route's legs (`legs`), authenticating, and the teardown are
+//! shared with `forward` and the routed scan, so every kind of connection
+//! keeps one policy.
 
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use russh::{
     Channel, ChannelMsg, ChannelWriteHalf,
-    client::{self, AuthResult, Handle, Msg},
+    client::{AuthResult, Handle, Msg},
 };
 use tokio::{
     io::AsyncWriteExt as _,
     net::{
-        TcpStream, UnixStream,
+        UnixStream,
         unix::{OwnedReadHalf, OwnedWriteHalf},
     },
     task::JoinHandle,
-    time::{Instant, sleep_until, timeout},
+    time::{sleep_until, timeout},
 };
 
 use crate::{
-    ClientKey, Failure, HostKey, Target, TunnelExit,
+    ClientKey, Failure, Leg, TunnelExit,
     classify::classify,
     client_key::SignerError,
-    config::{self, CONNECT_DEADLINE, SETUP_DEADLINE},
-    handler::{self, Client, OfferedSlot},
+    config::{CONNECT_DEADLINE, SETUP_DEADLINE},
+    handler::Client,
     hooks::{Event, Holder, Hooks, Mutant},
     teardown::{Fuse, Outcome, SignTracker, StopSignal, TeardownSlot},
-    transport::{KillSwitch, Killable},
+    transport::KillSwitch,
 };
 
 pub(crate) mod close;
+mod legs;
 
-/// How long to wait for russh's reason once the session has ended.
+pub(crate) use legs::{Ended, attribute, connect, scan};
+
+/// How long to wait for russh's reason once the session has ended, and for
+/// a lower leg of a route to report its end (C2.3).
 const SESSION_END_WAIT: Duration = Duration::from_secs(1);
 /// How long the teardown waits for the session task to end, and separately
 /// for running signing closures, before it settles `Unproven`.
@@ -46,12 +52,21 @@ pub(crate) const STDERR_TAIL: usize = 4096;
 /// The extended data stream that carries standard error (RFC 4254).
 const STDERR: u32 = 1;
 
-/// Where a connection goes and how it proves itself: the target, the client
-/// key, and the host's pins. The teardown drops it (condition 4).
+/// Where a connection goes and how it proves itself: the jumps, the
+/// destination, each with its pins, and the client key. The teardown drops
+/// it (condition 4).
 pub(crate) struct Login {
-    pub(crate) target: Target,
+    /// First contacted first; empty for a direct connection.
+    pub(crate) jumps: Vec<Leg>,
+    pub(crate) destination: Leg,
     pub(crate) key: ClientKey,
-    pub(crate) pins: Vec<HostKey>,
+}
+
+impl Login {
+    /// Every leg in order: the jumps, then the destination.
+    pub(crate) fn legs(&self) -> impl Iterator<Item = &Leg> {
+        self.jumps.iter().chain(std::iter::once(&self.destination))
+    }
 }
 
 pub(crate) struct Request {
@@ -59,15 +74,16 @@ pub(crate) struct Request {
     pub(crate) command: String,
 }
 
-/// The tunnel's deadlines; tests shorten them.
+/// The tunnel's deadlines; tests shorten them. `connect` and `setup` apply
+/// to each leg of a route; `join` is the whole teardown's.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Deadlines {
     pub(crate) connect: Duration,
     pub(crate) setup: Duration,
     pub(crate) disconnect: Duration,
-    /// For the session task, from the start of the teardown.
+    /// For the session tasks, from the start of the teardown.
     pub(crate) join: Duration,
-    /// For running signing closures, after the session task has ended.
+    /// For running signing closures, after the session tasks have ended.
     pub(crate) signers: Duration,
 }
 
@@ -94,14 +110,30 @@ pub(crate) struct Controls {
 /// What the tunnel started and must end before it can give a receipt.
 #[derive(Default)]
 pub(crate) struct Started {
-    /// Cuts the stream the session task owns.
+    /// What each leg started, leg 0 first; the destination's is last once
+    /// it began.
+    pub(crate) legs: Vec<LegStarted>,
+    /// Tasks that hold a channel's write half, and so a sender into the
+    /// destination's session task: the exec input forwarder, or a forward's
+    /// relays.
+    pub(crate) helpers: Vec<AbortOnDrop>,
+}
+
+/// What one leg of the route started.
+#[derive(Default)]
+pub(crate) struct LegStarted {
+    /// Cuts the stream the leg's session task owns.
     pub(crate) transport: Option<Arc<KillSwitch>>,
     pub(crate) session: Option<Session>,
     /// A session task may run that this tunnel can no longer join.
     unjoined: bool,
-    /// Tasks that hold a channel's write half, and so a sender into the
-    /// session task: the exec input forwarder, or a forward's relays.
-    pub(crate) helpers: Vec<AbortOnDrop>,
+}
+
+impl Started {
+    /// The leg started last: the destination's, once the route reached it.
+    pub(crate) fn last_mut(&mut self) -> Option<&mut LegStarted> {
+        self.legs.last_mut()
+    }
 }
 
 /// Runs the tunnel to its end. `record` receives the exit before the
@@ -119,6 +151,8 @@ pub(crate) async fn run(
         Outcome::Unproven
     };
     let fuse = Fuse::new(Arc::clone(&controls.teardown), on_drop);
+    // One tracker for every leg's signer (C2.5), so the teardown waits for
+    // a signature at any leg.
     let signers = SignTracker::default();
     let mut started = Started::default();
     let Request { login, command } = request;
@@ -135,6 +169,14 @@ pub(crate) async fn run(
     .await;
     match &exit {
         TunnelExit::Ssh(failure) => tracing::info!(category = "ssh", ?failure, "ssh tunnel failed"),
+        TunnelExit::Jump { leg, failure } => {
+            tracing::info!(
+                category = "ssh",
+                leg,
+                ?failure,
+                "ssh tunnel failed at a jump"
+            );
+        }
         TunnelExit::Remote { exit_status, .. } => {
             tracing::debug!(category = "ssh", ?exit_status, "remote command ended");
         }
@@ -162,11 +204,14 @@ async fn tunnel(
     local_read: OwnedReadHalf,
     local_write: &mut OwnedWriteHalf,
 ) -> TunnelExit {
-    let channel = match open(login, command, controls, signers, started).await {
-        Ok(channel) => channel,
-        Err(failure) => return TunnelExit::Ssh(failure),
+    let ended = match open(login, command, controls, signers, started).await {
+        Ok(channel) => match pump(controls, started, channel, local_read, local_write).await {
+            TunnelExit::Ssh(failure) => Ended::Destination(failure),
+            exit => return exit,
+        },
+        Err(ended) => ended,
     };
-    pump(controls, started, channel, local_read, local_write).await
+    attribute(started, ended, login.jumps.len()).await.exit()
 }
 
 async fn open(
@@ -175,118 +220,33 @@ async fn open(
     controls: &Controls,
     signers: &SignTracker,
     started: &mut Started,
-) -> Result<Channel<Msg>, Failure> {
+) -> Result<Channel<Msg>, Ended> {
     let setup_by = connect(login, controls, signers, started).await?;
-    let Some(session) = started.session.as_mut() else {
-        // `connect` keeps the session whenever it succeeds.
-        return Err(Failure::Protocol);
+    let Some(session) = started.last_mut().and_then(|leg| leg.session.as_mut()) else {
+        // `connect` keeps the destination's session whenever it succeeds.
+        return Err(Ended::Destination(Failure::Protocol));
     };
     let observe_stop = !controls.hooks.removes(Mutant::IgnoreStopInSetup);
-    tokio::select! {
+    let channel = tokio::select! {
         biased;
         () = controls.stop.stopped(), if observe_stop => Err(Failure::Cancelled),
         () = sleep_until(setup_by) => Err(Failure::Timeout),
         channel = exec_channel(session, command, controls) => channel,
-    }
+    };
+    channel.map_err(Ended::Destination)
 }
 
-/// Connects to the host, checks its key against the pins, and authenticates
-/// with the client key: TCP and key exchange within the connect deadline,
-/// authentication within the setup deadline that follows. On success the
-/// session is in `started` and the setup deadline is returned, so what the
-/// caller opens next shares it. Every failure leaves in `started` what the
-/// teardown must end.
-pub(crate) async fn connect(
-    login: &Login,
-    controls: &Controls,
-    signers: &SignTracker,
-    started: &mut Started,
-) -> Result<Instant, Failure> {
-    let host_keys = config::pinned_host_keys(&login.pins);
-    if host_keys.is_empty() {
-        // Every pin has a type this client cannot verify, so no key the host
-        // could offer would match one.
-        return Err(Failure::HostKeyChanged);
-    }
-    let stop = &controls.stop;
-    let connect_by = Instant::now() + controls.deadlines.connect;
-    // Until the TCP connection exists nothing of SSH has started, so this
-    // future may be dropped.
-    let address = (login.target.host.as_str(), login.target.port);
-    let socket = tokio::select! {
-        biased;
-        () = stop.stopped() => return Err(Failure::Cancelled),
-        () = sleep_until(connect_by) => return Err(Failure::Timeout),
-        socket = TcpStream::connect(address) => {
-            socket.map_err(|error| classify(&russh::Error::IO(error), None, true))?
-        }
-    };
-    // As russh's own `connect` does with `Config::nodelay`; a failure only
-    // costs latency.
-    let _ = socket.set_nodelay(true);
-    let transport = Arc::new(KillSwitch::new(controls.hooks.deaf_transport()));
-    started.transport = Some(Arc::clone(&transport));
-    let offered = OfferedSlot::default();
-    let client = Client::new(login.pins.clone(), true, Arc::clone(&offered))
-        .holding(controls.hooks.holder(Holder::Handler));
-    let stream = Killable::new(socket, Arc::clone(&transport));
-    let connecting = client::connect_stream(config::config(host_keys), stream, client);
-    tokio::pin!(connecting);
-    let connected = tokio::select! {
-        biased;
-        () = stop.stopped() => Err(Failure::Cancelled),
-        () = sleep_until(connect_by) => Err(Failure::Timeout),
-        connected = &mut connecting => Ok(connected),
-    };
-    let connected = match connected {
-        Ok(connected) => connected,
-        Err(cut) => {
-            if controls.hooks.removes(Mutant::DropConnectingOnCut) {
-                // The mutant drops the handshake, leaving any session task
-                // russh spawned to run on with the stream.
-                return Err(cut);
-            }
-            // russh may already run the session task, which only this future
-            // can join, so it is driven to its end rather than dropped:
-            // cutting the stream fails the handshake at once.
-            transport.kill();
-            match timeout(controls.deadlines.join, &mut connecting).await {
-                // It finished meanwhile; the teardown disconnects and joins.
-                Ok(Ok(handle)) => started.session = Some(Session::new(handle, &controls.hooks)),
-                Ok(Err(_)) => {}
-                Err(_) => started.unjoined = true,
-            }
-            return Err(cut);
-        }
-    };
-    let session = match connected {
-        Ok(handle) => started
-            .session
-            .insert(Session::new(handle, &controls.hooks)),
-        Err(error) => return Err(classify(&error, handler::take(&offered).as_ref(), true)),
-    };
-    // From here the session task is joined through the handle, so the
-    // setup future may be dropped on a stop or its deadline.
-    let setup_by = Instant::now() + controls.deadlines.setup;
-    let observe_stop = !controls.hooks.removes(Mutant::IgnoreStopInSetup);
-    tokio::select! {
-        biased;
-        () = stop.stopped(), if observe_stop => Err(Failure::Cancelled),
-        () = sleep_until(setup_by) => Err(Failure::Timeout),
-        authenticated = authenticate(session, login, controls, signers) => authenticated,
-    }?;
-    Ok(setup_by)
-}
-
+/// Authenticates as `user` with the client key, public key only. The
+/// signer is counted by `signers`, so the teardown waits for it.
 async fn authenticate(
     session: &mut Session,
-    login: &Login,
+    user: &str,
+    key: &ClientKey,
     controls: &Controls,
     signers: &SignTracker,
 ) -> Result<(), Failure> {
-    let public_key = login.key.public_key().map_err(|_| Failure::Auth)?;
-    let mut signer = login.key.signer(signers.clone());
-    let user = login.target.user.as_str();
+    let public_key = key.public_key().map_err(|_| Failure::Auth)?;
+    let mut signer = key.signer(signers.clone());
     // Public key only, never a fallback (`BatchMode`). `partial_success`
     // asks for a second method, so it is a failure too.
     match session
@@ -457,7 +417,7 @@ async fn pump(
     match output.finish() {
         Some(exit) => exit,
         None => {
-            let failure = match started.session.as_mut() {
+            let failure = match started.last_mut().and_then(|leg| leg.session.as_mut()) {
                 Some(session) => session_error(session).await,
                 None => None,
             };

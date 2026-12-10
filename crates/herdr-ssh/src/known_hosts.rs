@@ -22,7 +22,7 @@ use std::{
     },
 };
 
-use crate::{Error, HostKey, Result, Target};
+use crate::{Error, HostKey, PinName, Result};
 
 /// Serializes every write in the process, so a check and the write that
 /// depends on it cannot interleave with another scene's.
@@ -54,27 +54,31 @@ impl KnownHosts {
         }
     }
 
-    /// Every key pinned under `target`'s known-hosts name. A missing file
-    /// pins nothing.
-    pub fn pins(&self, target: &Target) -> Result<Pins> {
+    /// Every key pinned under `name`. A missing file pins nothing.
+    pub fn pins(&self, name: &PinName) -> Result<Pins> {
         let text = self.read()?.unwrap_or_default();
-        pins_in(&text, &target.known_hosts_name())
+        pins_in(&text, name.as_str())
     }
 
     /// Pins exactly `keys`, which the user approved after a scan found no
     /// pin. Fails with [`crate::Error::PinnedMeanwhile`] if the name gained a
     /// pin since.
-    pub fn trust(&self, target: &Target, keys: &[HostKey]) -> Result<()> {
+    pub fn trust(&self, name: &PinName, keys: &[HostKey]) -> Result<()> {
         if keys.is_empty() {
             return Err(Error::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "no host key to trust",
             )));
         }
-        let name = target.known_hosts_name();
+        if !name.is_writable() {
+            return Err(Error::InvalidTarget {
+                reason: "the host name cannot be written to the known hosts file",
+            });
+        }
+        let name = name.as_str();
         let _guard = WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let mut text = self.read()?.unwrap_or_default();
-        if let Pins::Keys(_) = pins_in(&text, &name)? {
+        if let Pins::Keys(_) = pins_in(&text, name)? {
             return Err(Error::PinnedMeanwhile);
         }
         if !text.is_empty() && !text.ends_with('\n') {
@@ -86,7 +90,7 @@ impl KnownHosts {
                 continue;
             }
             written.push(key);
-            text.push_str(&name);
+            text.push_str(name);
             text.push(' ');
             text.push_str(&key.known_hosts_fields());
             text.push('\n');
@@ -106,28 +110,28 @@ impl KnownHosts {
         Ok(())
     }
 
-    /// Removes every pin for `target`, after the user compared the pinned and
-    /// offered fingerprints and confirmed.
-    pub fn forget(&self, target: &Target) -> Result<()> {
-        self.forget_inner(target, None)
+    /// Removes every pin under `name`, after the user compared the pinned
+    /// and offered fingerprints and confirmed.
+    pub fn forget(&self, name: &PinName) -> Result<()> {
+        self.forget_inner(name, None)
     }
 
     /// Removes only the pins the user reviewed. Another scene changing them
     /// before confirmation requires a fresh review rather than deleting unseen keys.
-    pub fn forget_if_matches(&self, target: &Target, expected: &Pins) -> Result<()> {
-        self.forget_inner(target, Some(expected))
+    pub fn forget_if_matches(&self, name: &PinName, expected: &Pins) -> Result<()> {
+        self.forget_inner(name, Some(expected))
     }
 
-    fn forget_inner(&self, target: &Target, expected: Option<&Pins>) -> Result<()> {
-        let name = target.known_hosts_name();
+    fn forget_inner(&self, name: &PinName, expected: Option<&Pins>) -> Result<()> {
+        let name = name.as_str();
         let _guard = WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let text = self.read()?.unwrap_or_default();
         if let Some(expected) = expected
-            && &pins_in(&text, &name)? != expected
+            && &pins_in(&text, name)? != expected
         {
             return Err(Error::PinnedMeanwhile);
         }
-        let kept = without_name(&text, &name);
+        let kept = without_name(&text, name);
         if kept != text {
             self.replace(&kept)?;
             tracing::info!(category = "host_key", "removed pinned host keys");

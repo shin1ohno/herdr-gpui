@@ -2,10 +2,12 @@
 //! a normal exit included, ends here, and only this decides between
 //! `Complete` and `Unproven` (the conditions are in `crate::teardown`).
 
+use std::sync::Arc;
+
 use russh::Disconnect;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use super::{Controls, Login, Session, Started};
+use super::{Controls, LegStarted, Login, Session, Started};
 use crate::{
     hooks::{Event, Mutant},
     teardown::{Outcome, SignTracker},
@@ -23,12 +25,14 @@ pub(crate) async fn close(
         sleep(delay).await;
     }
     if hooks.removes(Mutant::LogTarget) {
-        tracing::debug!(
-            category = "ssh",
-            user = login.target.user.as_str(),
-            host = login.target.host.as_str(),
-            "ssh tunnel teardown started"
-        );
+        for leg in login.legs() {
+            tracing::debug!(
+                category = "ssh",
+                user = leg.target().user.as_str(),
+                host = leg.target().host.as_str(),
+                "ssh tunnel teardown started"
+            );
+        }
     }
     let outcome = end_work(started, signers, controls).await;
     let mut login = Some(login);
@@ -51,22 +55,32 @@ pub(crate) async fn close(
 }
 
 /// Ends what the tunnel started, in order: the helpers that hold a channel's
-/// write half, the input forwarder or a forward's relays (condition 2), the
-/// session task (condition 1), then running signing closures (condition 3). On `Unproven` the transport is cut, so a session task that
+/// write half, the input forwarder or a forward's relays (condition 2), each
+/// leg's session task from the destination outwards (condition 1, C2.5),
+/// then running signing closures (condition 3). Every leg shares the one
+/// deadline. On `Unproven` every transport is cut, so a session task that
 /// could not be joined still ends soon.
-async fn end_work(mut started: Started, signers: &SignTracker, controls: &Controls) -> Outcome {
+pub(super) async fn end_work(
+    mut started: Started,
+    signers: &SignTracker,
+    controls: &Controls,
+) -> Outcome {
     let hooks = &controls.hooks;
     let deadlines = controls.deadlines;
     let by = Instant::now() + deadlines.join;
-    let transport = started.transport.take();
+    let transports: Vec<Arc<KillSwitch>> = started
+        .legs
+        .iter()
+        .filter_map(|leg| leg.transport.clone())
+        .collect();
     let give_up = || {
-        if let Some(transport) = &transport {
+        for transport in &transports {
             transport.kill();
         }
         Outcome::Unproven
     };
     // Each helper holds a channel's write half, and so a sender into the
-    // session task.
+    // destination's session task.
     if !hooks.removes(Mutant::KeepInputForwarder) {
         for helper in std::mem::take(&mut started.helpers) {
             if timeout_at(by, helper.end()).await.is_err() {
@@ -74,12 +88,46 @@ async fn end_work(mut started: Started, signers: &SignTracker, controls: &Contro
             }
         }
     }
-    if started.unjoined {
+    if started.legs.iter().any(|leg| leg.unjoined) {
         return give_up();
     }
     let skip_join = hooks.removes(Mutant::ReceiptBeforeJoin);
     let accept_late = hooks.removes(Mutant::CompleteOnJoinTimeout);
-    if let Some(session) = started.session.take() {
+    let destination = started.legs.len().saturating_sub(1);
+    for (index, leg) in started.legs.iter_mut().enumerate().rev() {
+        // The mutant drops a jump's session without joining it.
+        let skip_leg = skip_join || (index < destination && hooks.removes(Mutant::SkipJumpJoin));
+        // The mutant gives every leg the whole deadline.
+        let leg_by = if hooks.removes(Mutant::DeadlinePerLeg) {
+            Instant::now() + deadlines.join
+        } else {
+            by
+        };
+        if !end_leg(leg, skip_leg, accept_late, controls, leg_by).await {
+            return give_up();
+        }
+        hooks.record(Event::LegEnded(index));
+    }
+    if !hooks.removes(Mutant::IgnoreSigners)
+        && timeout(deadlines.signers, signers.idle()).await.is_err()
+        && !hooks.removes(Mutant::CompleteOnSignerTimeout)
+    {
+        return give_up();
+    }
+    drop(started);
+    Outcome::Complete
+}
+
+/// Ends one leg's session task by `by`: `false` when it may still run.
+async fn end_leg(
+    leg: &mut LegStarted,
+    skip_join: bool,
+    accept_late: bool,
+    controls: &Controls,
+    by: Instant,
+) -> bool {
+    let transport = leg.transport.clone();
+    if let Some(session) = leg.session.take() {
         let joined = if skip_join {
             // The mutant drops the handle and does not wait for the task,
             // which ends on its own some time after the receipt.
@@ -89,7 +137,7 @@ async fn end_work(mut started: Started, signers: &SignTracker, controls: &Contro
             join(session, transport.as_deref(), controls, by).await
         };
         if !joined && !accept_late {
-            return give_up();
+            return false;
         }
     }
     // The session task owns the stream, so a stream not yet dropped means a
@@ -100,16 +148,9 @@ async fn end_work(mut started: Started, signers: &SignTracker, controls: &Contro
         && let Some(transport) = &transport
         && timeout_at(by, transport.wait_released()).await.is_err()
     {
-        return give_up();
+        return false;
     }
-    if !hooks.removes(Mutant::IgnoreSigners)
-        && timeout(deadlines.signers, signers.idle()).await.is_err()
-        && !hooks.removes(Mutant::CompleteOnSignerTimeout)
-    {
-        return give_up();
-    }
-    drop(started);
-    Outcome::Complete
+    true
 }
 
 /// Disconnects the session and waits, by `by`, for russh's session task to

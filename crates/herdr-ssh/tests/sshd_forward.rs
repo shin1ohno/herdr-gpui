@@ -7,17 +7,19 @@
 #[allow(dead_code)]
 #[path = "../../test-support/sandbox.rs"]
 mod sandbox;
+#[allow(dead_code)]
 #[path = "../../test-support/sshd.rs"]
 mod sshd;
 
 use anyhow::{Result, bail, ensure};
 use herdr_ssh::{
-    ClientKey, Forward, KnownHosts, Pins, Scan, Target,
+    ClientKey, Forward, KnownHosts, Leg, PermitOpen, PermitSet, Pins, Route, Scan, Target,
     forward::{Destination, Error},
 };
 use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
 use sshd::Sshd;
 use std::{
+    collections::BTreeSet,
     io::{Read as _, Write as _},
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
@@ -104,8 +106,8 @@ fn trusted(server: &Sshd, port: u16) -> Result<(Target, Pins)> {
         bail!("a new private host must require trust");
     };
     let hosts = KnownHosts::new(server.directory().join(format!("known_hosts-{port}")));
-    hosts.trust(&target, &keys)?;
-    let pins = hosts.pins(&target)?;
+    hosts.trust(&target.pin_name(), &keys)?;
+    let pins = hosts.pins(&target.pin_name())?;
     Ok((target, pins))
 }
 
@@ -367,6 +369,51 @@ fn private_sshd_unread_connection_does_not_stall_others() -> Result<()> {
         matches!(&ended, Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset),
         "the unread connection must be reset: {ended:?}"
     );
+    ensure!(forward.wait_end(Duration::ZERO).is_none());
+    Ok(())
+}
+
+/// FT-7: a forward through a jump reaches a port on the destination's own
+/// loopback; the jump's line is the one `ClientKey::jump_line` gives.
+#[test]
+#[ignore = "requires explicit HERDR_TEST_SSHD and HERDR_TEST_SSH_KEYGEN; starts a private sshd"]
+fn private_sshd_forward_through_a_jump_carries_one_http_request() -> Result<()> {
+    let key = software_key(28);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let http = listener.local_addr()?.port();
+    let serving = thread::spawn(move || -> Result<Vec<u8>> {
+        let (mut stream, _) = listener.accept()?;
+        let mut request = Vec::new();
+        let mut byte = [0; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte)?;
+            request.push(byte[0]);
+        }
+        stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 6\r\n\r\nrouted")?;
+        Ok(request)
+    });
+    let options = format!("restrict,port-forwarding,permitopen=\"localhost:{http}\"");
+    let server = Sshd::start(&line_with(&key, &options), "ed25519")?;
+    let (target, pins) = trusted(&server, server.port())?;
+    let Some(permits) = PermitSet::new(BTreeSet::from([PermitOpen::to(&target)])) else {
+        bail!("a jump line needs a next host");
+    };
+    let jump = Sshd::start(&key.jump_line("herdr-test", &permits)?, "ed25519")?;
+    let (jump_target, jump_pins) = trusted(&jump, jump.port())?;
+    let route = Route::through(vec![Leg::pinned(jump_target, &jump_pins)?])?;
+    let forward = Forward::connect_via(&route, &target, &key, &pins)?;
+    let mut stream = forward.open(Destination::localhost(http)?)?;
+    stream.set_read_timeout(Some(DEADLINE))?;
+    stream.write_all(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    ensure!(
+        response.starts_with(b"HTTP/1.0 200 OK\r\n") && response.ends_with(b"\r\n\r\nrouted"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    let request = serving.join().unwrap()?;
+    ensure!(request.starts_with(b"GET / HTTP/1.0\r\n"));
     ensure!(forward.wait_end(Duration::ZERO).is_none());
     Ok(())
 }

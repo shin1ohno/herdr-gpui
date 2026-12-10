@@ -204,6 +204,29 @@ fn start_watched(
     }
 }
 
+/// [`start_watched`] through `route`.
+fn start_watched_via(
+    route: &Route,
+    target: &Target,
+    pins: &Pins,
+    (key, watched): (ClientKey, std::sync::Weak<()>),
+    command: &str,
+    deadlines: Deadlines,
+    mut hooks: Hooks,
+) -> Watched {
+    let probe = Arc::new(crate::hooks::Probe::default());
+    probe.watch_key(watched);
+    hooks.probe = Some(Arc::clone(&probe));
+    let (stream, tunnel) = start_via(route, target, &key, pins, command, deadlines, hooks).unwrap();
+    drop(key);
+    stream.set_read_timeout(Some(SETTLE)).unwrap();
+    Watched {
+        stream,
+        tunnel,
+        probe,
+    }
+}
+
 /// Why a rule's check failed. Each mutant test asserts the one variant its
 /// removed rule must produce, so a scenario that breaks for another reason
 /// (`Fixture`, a timeout) cannot pass for it.
@@ -230,6 +253,8 @@ enum Violation {
     JoinNotObservedAtAuth,
     /// R12: the tunnel still held a copy of the client key at the receipt.
     KeyHeld,
+    /// FT-8: the legs were not ended from the destination outwards.
+    LegsOutOfOrder,
     /// R11: a log line carried a private value.
     PrivateValueLogged,
     /// R9: a connection reached the host.
@@ -299,4 +324,6 @@ mod host_ended;
 mod logs;
 mod open_stage;
 mod receipt;
+mod route;
+mod route_teardown;
 mod signing;
