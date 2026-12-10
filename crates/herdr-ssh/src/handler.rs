@@ -44,6 +44,9 @@ pub(crate) struct Client {
     /// whether the session task (and the pins it holds) has gone.
     #[cfg(test)]
     held: Option<Arc<()>>,
+    /// FT-3's mutant: any host key goes on to authentication.
+    #[cfg(test)]
+    accept_any: bool,
 }
 
 impl Client {
@@ -54,6 +57,8 @@ impl Client {
             offered,
             #[cfg(test)]
             held: None,
+            #[cfg(test)]
+            accept_any: false,
         }
     }
 
@@ -66,6 +71,29 @@ impl Client {
     #[cfg(not(test))]
     pub(crate) fn holding(self, _held: Option<Arc<()>>) -> Self {
         self
+    }
+
+    /// FT-3's mutant ([`crate::hooks::Mutant::AcceptAnyHostKey`]).
+    #[cfg(test)]
+    pub(crate) fn accepting_any(mut self, accept_any: bool) -> Self {
+        self.accept_any = accept_any;
+        self
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn accepting_any(self, _accept_any: bool) -> Self {
+        self
+    }
+
+    #[cfg(test)]
+    fn accepts_any(&self) -> bool {
+        self.accept_any
+    }
+
+    /// Outside tests only a pinned key is accepted.
+    #[cfg(not(test))]
+    fn accepts_any(&self) -> bool {
+        false
     }
 
     fn compare(&self, key: &PublicKey) -> Offered {
@@ -98,7 +126,7 @@ impl client::Handler for Client {
             PublicKeyOrCertificate::PublicKey { key, .. } => self.compare(key),
             PublicKeyOrCertificate::Certificate(_) => Offered::Refused,
         };
-        let accept = self.authenticate && offered == Offered::Pinned;
+        let accept = self.authenticate && (offered == Offered::Pinned || self.accepts_any());
         *self.offered.lock().unwrap_or_else(PoisonError::into_inner) = Some(offered);
         Ok(accept)
     }

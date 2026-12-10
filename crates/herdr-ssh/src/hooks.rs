@@ -16,6 +16,9 @@ use std::{sync::Arc, time::Duration};
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Mutant {
     // keep-sorted start
+    /// FT-3: the handler lets any host key go on to authentication, so the
+    /// client sends a user name and a signature before the host-key check.
+    AcceptAnyHostKey,
     /// R7: dropping a tunnel waits for its teardown.
     BlockingDrop,
     /// R8: a session task that outlives its deadline still yields `Complete`.
@@ -43,6 +46,8 @@ pub(crate) enum Mutant {
     KeepRequest,
     /// R11: the teardown log names the target and every jump (FT-11).
     LogTarget,
+    /// FT-14: `ClientKey::jump_line` has no length check.
+    NoJumpLineLimit,
     /// Re-review B1: the teardown polls the session's join again after the
     /// failure classification has already completed it, as the first head
     /// of this change did.

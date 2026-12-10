@@ -233,6 +233,9 @@ fn start_watched_via(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Violation {
     // keep-sorted start
+    /// FT-3: a user name or signature reached a host whose key is not
+    /// pinned, or a host behind it was reached.
+    AuthWithoutPin,
     /// Settled `Complete` where only `Unproven` may follow.
     CompleteInsteadOfUnproven,
     /// R7: dropping the tunnel waited.

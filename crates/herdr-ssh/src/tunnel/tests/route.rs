@@ -32,6 +32,17 @@ fn run_via(
     pins: &Pins,
     deadlines: Deadlines,
 ) -> (Vec<u8>, Watched) {
+    run_via_with(route, host, pins, deadlines, Hooks::default())
+}
+
+/// [`run_via`] with test hooks.
+fn run_via_with(
+    route: &Route,
+    host: &TestHost,
+    pins: &Pins,
+    deadlines: Deadlines,
+    hooks: Hooks,
+) -> (Vec<u8>, Watched) {
     let mut run = start_watched_via(
         route,
         &target(host.port),
@@ -39,7 +50,7 @@ fn run_via(
         watched_key(70, None),
         "routed",
         deadlines,
-        Hooks::default(),
+        hooks,
     );
     let mut output = Vec::new();
     run.stream.read_to_end(&mut output).unwrap();
@@ -189,6 +200,20 @@ fn failed_via(route: &Route, host: &TestHost, pins: &Pins, deadlines: Deadlines)
     run.tunnel.wait_exit(Duration::ZERO).unwrap()
 }
 
+/// The exit of a routed run with `mutant` removed, once its teardown settled.
+fn exit_via(
+    route: &Route,
+    host: &TestHost,
+    pins: &Pins,
+    mutant: Option<Mutant>,
+) -> Result<TunnelExit, Violation> {
+    let (_, run) = run_via_with(route, host, pins, Deadlines::default(), removing(mutant));
+    let _ = receipt(&run.tunnel)?;
+    run.tunnel
+        .wait_exit(Duration::ZERO)
+        .ok_or_else(|| fixture("no exit"))
+}
+
 #[test]
 fn a_jump_that_refuses_forwarding_is_prohibited() {
     let jump = TestHost::start(Behavior::ProhibitForwarding);
@@ -253,28 +278,46 @@ fn a_jump_that_never_answers_the_channel_times_out_at_that_jump() {
 /// FT-3 in process: a wrong pin at a leg stops the route at that leg before
 /// a user name or signature is sent there, and nothing reaches the legs
 /// after it.
-#[test]
-fn a_wrong_pin_stops_the_route_at_its_leg() {
+fn ft3_check(mutant: Option<Mutant>) -> Result<(), Violation> {
     let jump = TestHost::start(Behavior::Silent);
     let host = TestHost::start(exit_seven());
-    let wrong = Leg::pinned(target(jump.port), &pins()).unwrap();
-    let route = Route::through(vec![wrong]).unwrap();
-    assert_eq!(
-        failed_via(&route, &host, &host.pins, Deadlines::default()),
-        TunnelExit::Jump {
-            leg: 0,
-            failure: JumpFailure::Session(Failure::HostKeyChanged),
-        }
-    );
-    assert_eq!(Seen::get(&jump.seen.auths), 0);
-    assert_eq!(Seen::get(&host.seen.connections), 0);
+    let wrong = Leg::pinned(target(jump.port), &pins()).map_err(fixture)?;
+    let route = Route::through(vec![wrong]).map_err(fixture)?;
+    let exit = exit_via(&route, &host, &host.pins, mutant)?;
+    // What the hosts saw is the rule; the exit is its report.
+    if Seen::get(&jump.seen.auths) > 0 || Seen::get(&host.seen.connections) > 0 {
+        return Err(Violation::AuthWithoutPin);
+    }
+    let at_jump = TunnelExit::Jump {
+        leg: 0,
+        failure: JumpFailure::Session(Failure::HostKeyChanged),
+    };
+    if exit != at_jump {
+        return Err(fixture(format!("{exit:?}")));
+    }
+    let exit = exit_via(&through(&[&jump]), &host, &pins(), mutant)?;
+    if Seen::get(&host.seen.auths) > 0 {
+        return Err(Violation::AuthWithoutPin);
+    }
+    if exit != TunnelExit::Ssh(Failure::HostKeyChanged) {
+        return Err(fixture(format!("{exit:?}")));
+    }
+    Ok(())
+}
 
-    let route = through(&[&jump]);
+#[test]
+fn ft3_a_wrong_pin_stops_the_route_at_its_leg() {
+    holds(ft3_check(None));
+}
+
+/// FT-3's negative control: authenticating before the host-key check is
+/// caught at the first leg whose key is wrong.
+#[test]
+fn ft3_authenticating_before_the_pin_check_is_caught() {
     assert_eq!(
-        failed_via(&route, &host, &pins(), Deadlines::default()),
-        TunnelExit::Ssh(Failure::HostKeyChanged)
+        ft3_check(Some(Mutant::AcceptAnyHostKey)),
+        Err(Violation::AuthWithoutPin)
     );
-    assert_eq!(Seen::get(&host.seen.auths), 0);
 }
 
 /// FT-9 in process: the jump goes away while the command runs; the exit

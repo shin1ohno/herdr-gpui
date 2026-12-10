@@ -292,7 +292,8 @@ async fn handshake(
     this.transport = Some(Arc::clone(&transport));
     let offered = OfferedSlot::default();
     let client = Client::new(leg.pins().to_vec(), true, Arc::clone(&offered))
-        .holding(controls.hooks.holder(Holder::Handler));
+        .holding(controls.hooks.holder(Holder::Handler))
+        .accepting_any(controls.hooks.removes(Mutant::AcceptAnyHostKey));
     let stream = Killable::new(stream, Arc::clone(&transport));
     let connecting = client::connect_stream(config::config(host_keys), stream, client);
     tokio::pin!(connecting);

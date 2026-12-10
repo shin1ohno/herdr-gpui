@@ -122,37 +122,79 @@ fn comment_for(key: &ClientKey, permits: &PermitSet, bytes: usize) -> String {
     "x".repeat(bytes - bare + 1)
 }
 
-#[test]
-fn a_line_over_the_limit_is_refused() {
+/// FT-14's TooLong row: the longest line is accepted and one byte more is
+/// refused, whether the bytes come from the comment or from entries; `Err`
+/// says which part failed.
+fn too_long_row(hooks: &Hooks) -> Result<(), String> {
     let key = software_key(1);
     let permits = set([permit("a@box")]);
     let longest = comment_for(&key, &permits, JUMP_LINE_LIMIT);
-    let line = key.jump_line(&longest, &permits).unwrap();
-    assert_eq!(line.len(), JUMP_LINE_LIMIT);
+    let line = key
+        .jump_line_with(&longest, &permits, hooks)
+        .map_err(|error| format!("refused the longest line: {error}"))?;
+    if line.len() != JUMP_LINE_LIMIT {
+        return Err(format!("the longest line has {} bytes", line.len()));
+    }
     let over = format!("{longest}x");
-    assert_eq!(
-        key.jump_line(&over, &permits),
-        Err(JumpLineError::TooLong {
-            bytes: JUMP_LINE_LIMIT + 1
-        })
-    );
+    match key.jump_line_with(&over, &permits, hooks) {
+        Err(JumpLineError::TooLong { bytes }) if bytes == JUMP_LINE_LIMIT + 1 => {}
+        other => {
+            return Err(format!(
+                "accepted or misreported {} bytes: {:?}",
+                JUMP_LINE_LIMIT + 1,
+                other.map(|line| line.len())
+            ));
+        }
+    }
     // Entries count toward the limit as the comment does. About 200 fit;
     // the bound keeps a missing length check from running on.
     let mut many = BTreeSet::new();
     let mut port = 1;
     while port < 1_000
         && key
-            .jump_line(
+            .jump_line_with(
                 "ipad",
                 &PermitSet::new(many.clone()).unwrap_or_else(|| permits.clone()),
+                hooks,
             )
             .is_ok()
     {
         many.insert(permit(&format!("a@host-{port}.example:{port}")));
         port += 1;
     }
-    assert!(matches!(
-        key.jump_line("ipad", &PermitSet::new(many).unwrap()),
-        Err(JumpLineError::TooLong { bytes }) if bytes > JUMP_LINE_LIMIT
-    ));
+    let many = PermitSet::new(many).ok_or_else(|| "no entries".to_owned())?;
+    match key.jump_line_with("ipad", &many, hooks) {
+        Err(JumpLineError::TooLong { bytes }) if bytes > JUMP_LINE_LIMIT => Ok(()),
+        other => Err(format!(
+            "accepted entries past the limit: {:?}",
+            other.map(|line| line.len())
+        )),
+    }
+}
+
+#[test]
+fn a_line_over_the_limit_is_refused() {
+    assert_eq!(too_long_row(&Hooks::default()), Ok(()));
+    assert_eq!(
+        software_key(1).jump_line("x", &set([permit("a@box")])),
+        software_key(1).jump_line_with("x", &set([permit("a@box")]), &Hooks::default())
+    );
+}
+
+/// FT-14's negative control: without the length check the TooLong row
+/// fails, at its first over-limit line.
+#[test]
+fn a_missing_length_check_is_caught() {
+    let hooks = Hooks {
+        mutant: Some(Mutant::NoJumpLineLimit),
+        ..Hooks::default()
+    };
+    assert_eq!(
+        too_long_row(&hooks),
+        Err(format!(
+            "accepted or misreported {} bytes: Ok({})",
+            JUMP_LINE_LIMIT + 1,
+            JUMP_LINE_LIMIT + 1
+        ))
+    );
 }

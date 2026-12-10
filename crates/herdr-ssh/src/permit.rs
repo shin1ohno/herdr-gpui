@@ -8,7 +8,10 @@ use std::collections::BTreeSet;
 
 use thiserror::Error;
 
-use crate::{ClientKey, Target};
+use crate::{
+    ClientKey, Target,
+    hooks::{Hooks, Mutant},
+};
 
 /// The longest jump line, in bytes without the newline: OpenSSH reads
 /// `authorized_keys` lines of up to 8 kilobytes.
@@ -93,6 +96,16 @@ impl ClientKey {
     /// [`ClientKey::authorized_keys_line`], so the comment is visible ASCII
     /// and the result is exactly one line. `permitlisten` is never added.
     pub fn jump_line(&self, comment: &str, permits: &PermitSet) -> Result<String, JumpLineError> {
+        self.jump_line_with(comment, permits, &Hooks::default())
+    }
+
+    /// [`ClientKey::jump_line`] with its test hooks.
+    pub(crate) fn jump_line_with(
+        &self,
+        comment: &str,
+        permits: &PermitSet,
+        hooks: &Hooks,
+    ) -> Result<String, JumpLineError> {
         let mut line = String::from("restrict,port-forwarding");
         for permit in permits.iter() {
             line.push_str(",permitopen=\"");
@@ -101,7 +114,7 @@ impl ClientKey {
         }
         line.push(' ');
         line.push_str(&self.key_and_comment(comment));
-        if line.len() > JUMP_LINE_LIMIT {
+        if line.len() > JUMP_LINE_LIMIT && !hooks.removes(Mutant::NoJumpLineLimit) {
             return Err(JumpLineError::TooLong { bytes: line.len() });
         }
         Ok(line)
