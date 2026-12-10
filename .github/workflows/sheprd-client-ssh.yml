@@ -1,0 +1,66 @@
+name: Fork sheprd-client SSH
+# ci.yml runs only in the upstream repositories, so this fork checks the iPad
+# SSH module of sheprd-client and every crate that consumes herdr-ssh's API
+# itself: its tests on macOS and Linux, and its iOS code with clippy for
+# aarch64-apple-ios, which desktop builds cannot type-check.
+on:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  ssh-tests:
+    if: github.repository == 'shin1ohno/herdr-gpui'
+    name: sheprd-client ssh (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - run: cargo test --locked -p sheprd-client ssh::
+  consumers-linux:
+    if: github.repository == 'shin1ohno/herdr-gpui'
+    name: herdr-ssh consumers (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - name: Install Linux build dependencies
+        run: bash scripts/install-linux-deps.sh
+      # Compiles sheprd-gpui's i18n/errors/ssh.rs, which builds under
+      # all(test, unix) besides iOS.
+      - run: cargo test --locked -p sheprd-gpui --no-run
+      - run: cargo test --locked -p sheprd-core-client --features integration-test --no-run
+  ios:
+    if: github.repository == 'shin1ohno/herdr-gpui'
+    name: iOS type check (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - run: rustup target add aarch64-apple-ios
+      # The deployment target comes from the Info.plist template, as
+      # scripts/ios/lint.sh sets it.
+      - name: sheprd-client and herdr-ssh for aarch64-apple-ios
+        run: |
+          source scripts/ios/lib.sh
+          ios_export_deployment_target
+          cargo clippy --locked -p sheprd-client -p herdr-ssh --target aarch64-apple-ios --all-targets -- -D warnings
+      - name: sheprd-gpui for aarch64-apple-ios
+        run: |
+          source scripts/ios/lib.sh
+          ios_export_deployment_target
+          cargo clippy --locked -p sheprd-gpui --no-default-features --all-targets --target aarch64-apple-ios -- -D warnings
