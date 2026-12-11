@@ -16,6 +16,9 @@ use std::{sync::Arc, time::Duration};
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Mutant {
     // keep-sorted start
+    /// N1: a stopped routed scan aborts its task, dropping the jumps'
+    /// sessions unjoined, as the first head of the routed scan did.
+    AbortScanOnStop,
     /// FT-3: the handler lets any host key go on to authentication, so the
     /// client sends a user name and a signature before the host-key check.
     AcceptAnyHostKey,

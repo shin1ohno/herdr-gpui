@@ -7,9 +7,16 @@
 //! a host key the user must approve, before any packet is sent, and a
 //! reconnect never asks. Failures are classified from the tunnel's typed
 //! exit (see `ipad`), never from what the host wrote.
-use super::{Bridge, Destination, HostKeys, HostProbe, SshChannel, SshFailure, ipad, mux};
+//!
+//! Every target string is resolved through the route table (`routes`), so a
+//! saved host is reached through its jump hosts under the pin names the app
+//! published, and each fixed budget grows by `JUMP_ALLOWANCE` per jump.
+use super::{
+    Bridge, Destination, HostKeys, HostProbe, Resolved, RouteSpec, SshChannel, SshFailure, ipad,
+    mux, routes,
+};
 use crate::{Result, catalog::validate_target, limits::POLL, session_socket, transport::Stream};
-use herdr_ssh::{ClientKey, KnownHosts, Pins, SignError, Target, Tunnel};
+use herdr_ssh::{ClientKey, KnownHosts, PermitSet, Pins, SignError, Target, Tunnel};
 use sheprd_credentials::device_key::DeviceKey;
 use std::{
     net::Shutdown,
@@ -51,8 +58,25 @@ pub fn exec_ssh_stream(target: &str, remote_command: &str) -> Result<(Stream, Tu
 pub fn probe_host_with(target: &str, session: &str, _keys: HostKeys) -> Result<HostProbe> {
     validate_target(target)?;
     session_socket(Path::new(""), session)?;
+    let resolved = routes::resolve(target)?;
     tracing::info!(category = "probe", "probing host");
-    probe(target, &super::probe_command(session))
+    probe(&resolved, &super::probe_command(session))
+}
+
+/// [`probe_host_with`] for a host the app describes by its whole route,
+/// saved or not (C2.8): the spec's pins are read as a saved host's are, and a
+/// jump without pins, or one that shares a key with the host, is refused
+/// before anything is connected.
+pub fn probe_host_routed(session: &str, spec: &RouteSpec) -> Result<HostProbe> {
+    session_socket(Path::new(""), session)?;
+    let known_hosts = known_hosts()?;
+    let resolved = spec.resolve(|name| known_hosts.pins(name))?;
+    tracing::info!(
+        category = "probe",
+        jumps = spec.jumps().len(),
+        "probing host"
+    );
+    probe(&resolved, &super::probe_command(session))
 }
 
 /// `target` as the in-process client connects to it. iPadOS has no SSH
@@ -122,7 +146,8 @@ pub fn run_remote(
 }
 
 /// Runs an application command with its own stdout cap, never exceeding the
-/// client's hard probe limit. Blocks: call only from a background worker.
+/// client's hard probe limit. `timeout` grows by `JUMP_ALLOWANCE` for each
+/// jump of the target's route. Blocks: call only from a background worker.
 pub fn run_ssh_command(
     target: &str,
     remote_command: &str,
@@ -130,11 +155,33 @@ pub fn run_ssh_command(
     output_limit: u64,
     cancelled: impl Fn() -> bool,
 ) -> Result<(ExitStatus, Vec<u8>)> {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
     if cancelled() {
         return Err(super::Error::Cancelled.into());
     }
-    let (mut stream, tunnel) = spawn(target, remote_command)?;
+    let resolved = routes::resolve(target)?;
+    run_resolved(
+        resolved,
+        remote_command,
+        started,
+        timeout,
+        output_limit,
+        cancelled,
+    )
+}
+
+/// [`run_ssh_command`] to a resolved target, its deadline counted from
+/// `started`.
+fn run_resolved(
+    resolved: Resolved,
+    remote_command: &str,
+    started: Instant,
+    timeout: Duration,
+    output_limit: u64,
+    cancelled: impl Fn() -> bool,
+) -> Result<(ExitStatus, Vec<u8>)> {
+    let deadline = started + timeout.saturating_add(resolved.allowance());
+    let (mut stream, tunnel) = exec(resolved, remote_command)?;
     stream.shutdown(Shutdown::Write)?;
     stream.set_read_timeout(Some(POLL))?;
     let output = super::exec_output::read(&mut stream, deadline, output_limit, &cancelled)?;
@@ -156,11 +203,8 @@ pub fn run_ssh_command(
             herdr_ssh::TunnelExit::Ssh(herdr_ssh::Failure::Cancelled) => {
                 Err(super::Error::Cancelled.into())
             }
-            herdr_ssh::TunnelExit::Ssh(failure) => {
-                Err(super::Error::Refused(ipad::ssh_failure(failure)).into())
-            }
-            herdr_ssh::TunnelExit::Jump { failure, .. } => {
-                Err(super::Error::Refused(ipad::jump_failure(failure)).into())
+            exit @ (herdr_ssh::TunnelExit::Ssh(_) | herdr_ssh::TunnelExit::Jump { .. }) => {
+                Err(ipad::exit_error(&exit).into())
             }
         };
     }
@@ -175,51 +219,65 @@ pub fn run_ssh_command(
 /// hosts file: call only from a background worker, never the UI thread.
 pub fn forward_connect(target: &str) -> Result<herdr_ssh::Forward> {
     validate_target(target)?;
-    let target = parse(target)?;
-    let pins = known_hosts()?
-        .pins(&target.pin_name())
-        .map_err(Error::Ssh)?;
-    if pins == Pins::None {
-        tracing::warn!(category = "ssh", "host has no trusted key");
-        return Err(super::Error::Refused(SshFailure::HostKey).into());
-    }
+    let resolved = routes::resolve(target)?;
+    trusted(&resolved)?;
     let key = client_key()?;
-    herdr_ssh::Forward::connect(&target, &key, &pins)
+    herdr_ssh::Forward::connect_via(&resolved.route, &resolved.target, &key, &resolved.pins)
         .map_err(|error| Error::Ssh(herdr_ssh::Error::Forward(error)).into())
 }
 
-/// Starts `remote_command` on `target` and returns this end of its standard
-/// streams at once; the connection proceeds on the client's runtime, within
-/// the bridge's ready deadline. Blocks on the Keychain and the known hosts
-/// file: call it off the UI thread.
-fn spawn(target: &str, remote_command: &str) -> Result<(Stream, Tunnel)> {
-    let target = parse(target)?;
-    let pins = known_hosts()?
-        .pins(&target.pin_name())
-        .map_err(Error::Ssh)?;
-    if pins == Pins::None {
+/// Refuses a host with no pinned key, before the Keychain is read.
+fn trusted(resolved: &Resolved) -> Result<()> {
+    if resolved.pins == Pins::None {
         tracing::warn!(category = "ssh", "host has no trusted key");
         return Err(super::Error::Refused(SshFailure::HostKey).into());
     }
+    Ok(())
+}
+
+/// Starts `remote_command` on `target` through its route and returns this
+/// end of its standard streams at once; the connection proceeds on the
+/// client's runtime, within the bridge's ready deadline. Blocks on the
+/// Keychain and the known hosts file: call it off the UI thread.
+fn spawn(target: &str, remote_command: &str) -> Result<(Stream, Tunnel)> {
+    exec(routes::resolve(target)?, remote_command)
+}
+
+/// [`spawn`] to a resolved target.
+fn exec(resolved: Resolved, remote_command: &str) -> Result<(Stream, Tunnel)> {
+    trusted(&resolved)?;
     let key = client_key()?;
-    Ok(herdr_ssh::exec(&target, &key, &pins, remote_command).map_err(Error::Ssh)?)
+    let Resolved {
+        route,
+        target,
+        pins,
+        ..
+    } = resolved;
+    Ok(herdr_ssh::exec_via(&route, &target, &key, &pins, remote_command).map_err(Error::Ssh)?)
 }
 
 /// The bridge, ready for the client protocol once the remote accepted the
 /// handshake. A tunnel that closes first is classified from how it ended.
 fn start_bridge(target: &str, remote_command: &str, stop: &AtomicBool) -> Result<(Stream, Tunnel)> {
-    let (mut stream, tunnel) = spawn(target, remote_command)?;
+    let resolved = routes::resolve(target)?;
+    // The ready deadline counts from a start moved later by the route's
+    // allowance: `await_ready` reads a start not yet reached as no time
+    // elapsed.
+    let started = Instant::now()
+        .checked_add(resolved.allowance())
+        .unwrap_or_else(Instant::now);
+    let (mut stream, tunnel) = exec(resolved, remote_command)?;
     stream.set_read_timeout(Some(POLL))?;
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-    match super::handshake(&mut stream, stop) {
+    match super::negotiate(&mut stream, stop, true, started) {
         Err(crate::Error::Ssh(super::Error::Closed)) => {
-            let failure = diagnose(&tunnel, stop);
+            let error = diagnose(&tunnel, stop);
             tracing::warn!(
                 category = "ssh",
-                ?failure,
+                ?error,
                 "bridge closed before it was ready"
             );
-            Err(super::Error::Refused(failure).into())
+            Err(error.into())
         }
         result => result.map(|()| (stream, tunnel)),
     }
@@ -228,15 +286,15 @@ fn start_bridge(target: &str, remote_command: &str, stop: &AtomicBool) -> Result
 /// How a tunnel whose stream closed ended, waiting at most
 /// `DIAGNOSE_TIMEOUT`. A tunnel that does not say in time, or a stop, reads
 /// as `Other`, as a desktop `ssh` that does not exit in time does.
-fn diagnose(tunnel: &Tunnel, stop: &AtomicBool) -> SshFailure {
+fn diagnose(tunnel: &Tunnel, stop: &AtomicBool) -> super::Error {
     let deadline = Instant::now() + DIAGNOSE_TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if let Some(exit) = tunnel.wait_exit(remaining.min(DIAGNOSE_SLICE)) {
-            return ipad::exit_failure(&exit);
+            return ipad::exit_error(&exit);
         }
         if remaining.is_zero() || stop.load(Ordering::Acquire) {
-            return SshFailure::Other;
+            return super::Error::Refused(SshFailure::Other);
         }
     }
 }
@@ -244,11 +302,24 @@ fn diagnose(tunnel: &Tunnel, stop: &AtomicBool) -> SshFailure {
 /// How long one wait for a tunnel's exit lasts before the stop flag is read.
 const DIAGNOSE_SLICE: Duration = Duration::from_millis(100);
 
+/// Runs `remote_command` to a resolved target within the probe's budget and
+/// output limit.
+fn run_probe(resolved: &Resolved, remote_command: &str) -> Result<(ExitStatus, Vec<u8>)> {
+    run_resolved(
+        resolved.clone(),
+        remote_command,
+        Instant::now(),
+        super::PROBE_TIMEOUT,
+        super::PROBE_OUTPUT_LIMIT,
+        || false,
+    )
+}
+
 /// Runs the probe script and classifies what it printed, as the desktop
-/// does with an `ssh` child.
-fn probe(target: &str, remote_command: &str) -> Result<HostProbe> {
-    let (status, output) = match run_remote(target, remote_command, super::PROBE_TIMEOUT, || false)
-    {
+/// does with an `ssh` child. A route that fails at a jump is the route's
+/// error, not a host's SSH failure.
+fn probe(resolved: &Resolved, remote_command: &str) -> Result<HostProbe> {
+    let (status, output) = match run_probe(resolved, remote_command) {
         Ok(result) => result,
         Err(crate::Error::Ssh(super::Error::Refused(failure))) => {
             return Ok(HostProbe::SshFailed(failure));
@@ -267,12 +338,7 @@ fn probe(target: &str, remote_command: &str) -> Result<HostProbe> {
     );
     let probe = probe.ok_or(super::Error::Closed)?;
     Ok(ipad::with_core_probe(probe, || {
-        let (status, output) = run_remote(
-            target,
-            &super::core::probe_command(),
-            super::PROBE_TIMEOUT,
-            || false,
-        )?;
+        let (status, output) = run_probe(resolved, &super::core::probe_command())?;
         Ok(status.success() && output == b"herdr-core-available:1\n")
     }))
 }
@@ -296,7 +362,7 @@ pub(super) fn known_hosts() -> Result<KnownHosts> {
 
 /// This installation's key, created on first use. The private half stays
 /// with the device key; only its signatures reach the client.
-fn client_key() -> Result<ClientKey> {
+pub(super) fn client_key() -> Result<ClientKey> {
     let device = DeviceKey::load_or_create(KEY_LABEL).map_err(Error::DeviceKey)?;
     client_key_from(device)
 }
@@ -334,7 +400,21 @@ pub fn replace_authorized_key() -> Result<String> {
 }
 
 fn authorized_key_line(key: &ClientKey) -> String {
+    key.authorized_keys_line(&key_comment())
+}
+
+/// The line that lets this iPad's key through a jump host to `permits` and
+/// nothing else (C2.6), for the user to add to `~/.ssh/authorized_keys` on
+/// that jump host. Creates the key on first use; blocks on the Keychain, so
+/// call it off the UI thread.
+pub fn jump_line(permits: &PermitSet) -> Result<String> {
+    client_key()?
+        .jump_line(&key_comment(), permits)
+        .map_err(|error| super::Error::JumpLine(error).into())
+}
+
+/// This device's comment on its key lines.
+fn key_comment() -> String {
     let device = rustix::system::uname();
-    let name = device.nodename().to_string_lossy();
-    key.authorized_keys_line(&ipad::key_comment(&name))
+    ipad::key_comment(&device.nodename().to_string_lossy())
 }

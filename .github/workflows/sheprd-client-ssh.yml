@@ -51,6 +51,8 @@ jobs:
       # all(test, unix) besides iOS.
       - run: cargo test --locked -p sheprd-gpui --no-run
       - run: cargo test --locked -p sheprd-core-client --features integration-test --no-run
+      # The route table's cores and tests build under all(test, unix).
+      - run: cargo clippy --locked -p sheprd-client --all-targets -- -D warnings
   ios:
     if: github.repository == 'shin1ohno/herdr-gpui'
     name: iOS type check (${{ inputs.macos_runner || 'macos-15' }})

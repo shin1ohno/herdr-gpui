@@ -99,6 +99,18 @@ impl Default for Deadlines {
     }
 }
 
+impl Deadlines {
+    /// The longest a stopped routed scan takes to end what it started: a
+    /// handshake cut and driven to its end, the wait for a lower leg's
+    /// report, then the teardown's joins and signers.
+    pub(crate) fn scan_teardown(&self) -> Duration {
+        self.join
+            .saturating_add(SESSION_END_WAIT)
+            .saturating_add(self.join)
+            .saturating_add(self.signers)
+    }
+}
+
 /// What the tunnel's task shares with its [`Tunnel`](crate::Tunnel).
 pub(crate) struct Controls {
     pub(crate) stop: Arc<StopSignal>,

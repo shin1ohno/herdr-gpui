@@ -15,6 +15,17 @@ error-client-ssh-unsupported = SSH port forwarding is not supported on this plat
 error-client-ssh-process-unsupported = this device cannot start programs to reach a host
 # iPadOS only. Known hosts are the host keys this iPad has trusted.
 error-client-ssh-state-dir = no state directory to keep known hosts in
+# iPadOS only. A jump host is a computer this iPad connects through to reach
+# another one (OpenSSH's ProxyJump, ssh -J); its line is the authorized_keys
+# line that lets this iPad through it. $bytes is the line's length.
+error-client-ssh-jump-line-too-long = the jump host line would be { $bytes } bytes long; the limit is 8191
+# iPadOS only. $jump counts the jump hosts from 1 in the order they are
+# listed. A host and a jump host on its route that trust the same host key
+# could be the same computer posing as the other, so the route is refused.
+error-client-ssh-route-key-shared = jump host { $jump } and the host have the same trusted host key; trust each computer's own key
+# iPadOS only. The saved hosts' routes are how this iPad reaches each saved
+# host; this host is not among them.
+error-client-ssh-route-unknown = this host is not among the saved hosts; save it again
 
 # Why SSH closed the bridge, shown after "SSH bridge closed:" or on its own.
 error-client-ssh-failure-auth = authentication failed; load a key into the agent or open a ControlMaster connection in a terminal

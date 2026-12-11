@@ -5,8 +5,8 @@
 //! stderr, which anyone controlling the host can write, never names one.
 //!
 //! Pure functions only, so they run in this crate's tests on any Unix host.
-use super::{HostProbe, SshFailure};
-use herdr_ssh::{Failure, JumpFailure, TunnelExit};
+use super::{Error, HostKeyFingerprint, HostProbe, SshFailure};
+use herdr_ssh::{Failure, HostKey, JumpFailure, TunnelExit};
 
 /// A working Herdr 1 remains the preferred path. When it cannot connect,
 /// discover Herdr 2 without losing whether Herdr 1 needs an update.
@@ -59,9 +59,10 @@ pub(super) fn ssh_failure(failure: Failure) -> SshFailure {
     }
 }
 
-/// A jump host's failure (C2.10, provisional until F2 maps it to its own
-/// error): the jump's own session as any host's, the channel to the next
-/// host as no SSH class. No path here builds a route yet.
+/// The class a jump host's failure reads as where only an [`SshFailure`]
+/// fits, such as a closed bridge's retry category: the jump's own session as
+/// any host's, the channel to the next host as no SSH class. A route reports
+/// the failure itself as [`Error::Jump`] ([`exit_error`]).
 pub(super) fn jump_failure(failure: JumpFailure) -> SshFailure {
     match failure {
         JumpFailure::Session(failure) => ssh_failure(failure),
@@ -87,6 +88,19 @@ pub(super) fn exit_failure(exit: &TunnelExit) -> SshFailure {
     }
 }
 
+/// The error a tunnel that ended without its command's result reports: a
+/// jump's failure as the route's own, with the same leg and class (C2.9),
+/// and any other end as the class [`exit_failure`] gives it.
+pub(super) fn exit_error(exit: &TunnelExit) -> Error {
+    match exit {
+        TunnelExit::Jump { leg, failure } => Error::Jump {
+            leg: *leg,
+            failure: *failure,
+        },
+        exit => Error::Refused(exit_failure(exit)),
+    }
+}
+
 /// A host key algorithm as `ssh-keygen -l` names its type, with the key's
 /// size where the algorithm fixes it. RSA keys vary, and the in-process
 /// client reports no size for them.
@@ -99,6 +113,20 @@ pub(super) fn key_kind(algorithm: &str) -> Option<(&'static str, u32)> {
         "ssh-rsa" | "rsa-sha2-256" | "rsa-sha2-512" => ("RSA", 0),
         _ => return None,
     })
+}
+
+/// One key as `ssh-keygen -l` describes it. The in-process client reports
+/// no size for an RSA key, so its `bits` is 0.
+pub(super) fn describe(key: &HostKey) -> HostKeyFingerprint {
+    let (kind, bits) = match key_kind(key.algorithm()) {
+        Some(kind) => kind,
+        None => (key.algorithm(), 0),
+    };
+    HostKeyFingerprint {
+        kind: kind.to_owned(),
+        bits,
+        fingerprint: key.fingerprint(),
+    }
 }
 
 /// Longest device name kept in a key comment.
