@@ -29,7 +29,10 @@ use std::{
 #[cfg(target_os = "ios")]
 mod pinned;
 #[cfg(target_os = "ios")]
-pub use pinned::{HostKeyChange, changed_host_key, forget_host_key, scan_host_key, trust_host_key};
+pub use pinned::{
+    HostKeyChange, RoutedScan, changed_host_key, forget_host_key, scan_host_key,
+    scan_host_key_routed, trust_host_key,
+};
 
 /// Upper bound on the entries `ssh` records for one host, normally one line
 /// (two when `CheckHostIP` also records the address).
@@ -63,10 +66,11 @@ pub struct NewHostKey {
     name: String,
     #[cfg(not(target_os = "ios"))]
     checked: Vec<PathBuf>,
-    /// The host and the exact keys the scan saw, which are what an approval
-    /// pins: never a key fetched again after the user compared these.
+    /// The name the host's keys are pinned under, and the exact keys the
+    /// scan saw, which are what an approval pins: never a key fetched again
+    /// after the user compared these.
     #[cfg(target_os = "ios")]
-    target: herdr_ssh::Target,
+    pin_name: herdr_ssh::PinName,
     #[cfg(target_os = "ios")]
     keys: Vec<herdr_ssh::HostKey>,
 }
@@ -85,6 +89,13 @@ impl NewHostKey {
     /// The file the entries are appended to.
     pub fn known_hosts(&self) -> &Path {
         &self.known_hosts
+    }
+
+    /// The name an approval pins the keys under: the route's own pin name for
+    /// a routed scan (C2.8), the target's own for any other.
+    #[cfg(target_os = "ios")]
+    pub fn pin_name(&self) -> &herdr_ssh::PinName {
+        &self.pin_name
     }
 
     /// A synthetic scan for downstream state-machine tests. Callers must not

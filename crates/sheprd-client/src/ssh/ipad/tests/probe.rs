@@ -52,9 +52,6 @@ fn ssh_failure_never_attempts_another_connection() {
 #[test]
 fn a_failed_core_probe_keeps_the_herdr_1_advice() {
     for probe in [HostProbe::Outdated, HostProbe::Missing] {
-        assert_eq!(
-            with_core_probe(probe, || Err(crate::ssh::Error::Timeout.into())),
-            probe
-        );
+        assert_eq!(with_core_probe(probe, || Err(Error::Timeout.into())), probe);
     }
 }

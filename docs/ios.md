@@ -267,6 +267,32 @@ remote. The iPad keeps all of that and replaces only the `ssh` process:
   bridge; a host with no pinned key fails as `SshFailure::HostKey` before the
   Keychain is read. It blocks on the Keychain and the known hosts file, so
   call it from a worker.
+- **Jump hosts and host-key aliases.** `exec_via`, `scan_via` and
+  `Forward::connect_via` reach a host through one to three jump hosts, as
+  `ssh -J` does: each leg's key is checked against that leg's own pins before
+  anything is sent there, the device key signs at each leg as its own user,
+  and a jump opens only the `direct-tcpip` channel to the next leg. A host's
+  keys may be pinned under an alias (OpenSSH's `HostKeyAlias`) instead of its
+  own name. `sheprd_client::ssh::set_routes` takes the app's route table: one
+  `RouteSpec` per saved host (its pin name, and each jump's target and pin
+  name), at most 32. A refused table is never cut short; it leaves an empty
+  table, so every saved host is refused until a valid one replaces it. The
+  bridge, `run_ssh_command`, `exec_ssh_stream`, the probe and
+  `forward_connect` resolve each target through the table: before the first
+  table a target is direct under its own name; after one, a target it does
+  not list is `RouteUnknown`. Resolution reads every pin under the names the
+  spec carries, refuses a jump with no pin as that jump's unknown key, and
+  refuses a host that shares a pinned key with one of its jumps
+  (`RouteKeyShared`), so a jump cannot pose as the host; neither connects
+  anything. Each fixed budget, the bridge's 15 s ready deadline and a
+  command's timeout, grows by `JUMP_ALLOWANCE` (2 s) per jump. A jump's
+  failure is `ssh::Error::Jump`, its leg counted from 0 and shown from 1.
+  `scan_host_key_routed` and `probe_host_routed` take a whole spec, for a host
+  being added; approving the scanned key pins it under the spec's pin name.
+  `scan_via` ends the jumps' sessions before it returns, after a stop too.
+  `jump_line` gives the line for a jump host's `authorized_keys`:
+  `restrict,port-forwarding,permitopen="<host>:<port>",…` naming exactly the
+  next hops.
 - **The desktop `ssh` policy, kept in process:** public-key authentication
   only, never a fallback, and `partial_success` counts as failure
   (`BatchMode`); 10 s for TCP connect and key exchange (`ConnectTimeout`);

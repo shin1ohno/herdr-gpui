@@ -123,8 +123,53 @@ fn the_key_comment_is_one_safe_word() {
     }
 }
 
-/// C2.10's provisional mapping: a jump's own session reads as any host's;
-/// its channel classes name no SSH class until F2 gives them their own.
+const EVERY_JUMP_FAILURE: &[JumpFailure] = &[
+    JumpFailure::ChannelRefused,
+    JumpFailure::ChannelTimeout,
+    JumpFailure::NextUnreachable,
+    JumpFailure::Prohibited,
+];
+
+/// FT-23: a tunnel that failed at a jump reports the route's own error, with
+/// the same leg and class, never a destination's `Refused`.
+#[test]
+fn a_jump_exit_is_the_routes_own_error_with_its_leg_and_class() {
+    let failures = EVERY_FAILURE
+        .iter()
+        .map(|failure| JumpFailure::Session(*failure))
+        .chain(EVERY_JUMP_FAILURE.iter().copied());
+    for failure in failures {
+        for leg in 0..3 {
+            let exit = TunnelExit::Jump { leg, failure };
+            assert!(
+                matches!(
+                    exit_error(&exit),
+                    Error::Jump { leg: seen, failure: class } if seen == leg && class == failure
+                ),
+                "{exit:?}"
+            );
+        }
+    }
+    // Every other end keeps the class it had.
+    for &failure in EVERY_FAILURE {
+        let exit = TunnelExit::Ssh(failure);
+        assert!(
+            matches!(exit_error(&exit), Error::Refused(class) if class == ssh_failure(failure)),
+            "{exit:?}"
+        );
+    }
+    let exit = TunnelExit::Remote {
+        exit_status: Some(127),
+        stderr_tail: Vec::new(),
+    };
+    assert!(matches!(
+        exit_error(&exit),
+        Error::Refused(SshFailure::HerdrMissing)
+    ));
+}
+
+/// Where only a class fits, a jump's own session reads as any host's, and
+/// its channel classes as no SSH class.
 #[test]
 fn a_jump_failure_reads_as_its_session_or_as_other() {
     for failure in EVERY_FAILURE {
@@ -134,13 +179,42 @@ fn a_jump_failure_reads_as_its_session_or_as_other() {
         };
         assert_eq!(exit_failure(&exit), ssh_failure(*failure), "{exit:?}");
     }
-    for failure in [
-        JumpFailure::ChannelRefused,
-        JumpFailure::ChannelTimeout,
-        JumpFailure::NextUnreachable,
-        JumpFailure::Prohibited,
-    ] {
+    for &failure in EVERY_JUMP_FAILURE {
         let exit = TunnelExit::Jump { leg: 2, failure };
         assert_eq!(exit_failure(&exit), SshFailure::Other, "{exit:?}");
     }
+}
+
+/// C2.9: a jump's error retries as its class would; a route refused before
+/// any connection needs the user; a jump line too long is the caller's input.
+#[test]
+fn route_errors_report_their_kinds() {
+    use std::io::ErrorKind;
+    let jump = |failure| Error::Jump { leg: 1, failure };
+    assert_eq!(
+        jump(JumpFailure::Session(Failure::Auth)).kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        jump(JumpFailure::Session(Failure::Unreachable)).kind(),
+        ErrorKind::NotConnected
+    );
+    assert_eq!(
+        jump(JumpFailure::Prohibited).kind(),
+        Error::Refused(SshFailure::Other).kind()
+    );
+    assert_eq!(
+        Error::RouteKeyShared { leg: 0 }.kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert_eq!(Error::RouteUnknown.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(
+        Error::JumpLine(herdr_ssh::JumpLineError::TooLong { bytes: 8192 }).kind(),
+        ErrorKind::InvalidInput
+    );
+    // Users count jumps from 1.
+    let shown = jump(JumpFailure::Prohibited).to_string();
+    assert!(shown.starts_with("jump host 2 "), "{shown}");
+    let shown = Error::RouteKeyShared { leg: usize::MAX }.to_string();
+    assert!(shown.contains(&usize::MAX.to_string()), "{shown}");
 }

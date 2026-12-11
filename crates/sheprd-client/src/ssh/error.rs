@@ -3,6 +3,9 @@
 use super::SshFailure;
 use std::io;
 
+// The route variants hold `herdr-ssh` types, which this crate builds only on
+// iPadOS and in its Unix tests (`routes`).
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     // keep-sorted start
@@ -19,6 +22,18 @@ pub enum Error {
     InvalidSocket,
     #[error("invalid SSH target (options, controls, and passwords are forbidden)")]
     InvalidTarget,
+    /// The route failed at jump `leg`, 0 being the jump this device connects
+    /// to, for the reason `herdr-ssh` classified (C2.9).
+    #[cfg(any(target_os = "ios", all(test, unix)))]
+    #[error("jump host {} of the route failed: {failure}", .leg.saturating_add(1))]
+    Jump {
+        leg: usize,
+        failure: herdr_ssh::JumpFailure,
+    },
+    /// `jump_line` made no line for the set of hosts.
+    #[cfg(any(target_os = "ios", all(test, unix)))]
+    #[error(transparent)]
+    JumpLine(herdr_ssh::JumpLineError),
     /// `ssh -G` named no user known hosts file a host key could be saved to.
     #[error("SSH has no user known hosts file to save the host key to")]
     KnownHostsUnavailable,
@@ -27,6 +42,15 @@ pub enum Error {
     /// `ssh` closed the bridge before it was ready, for the reason classified.
     #[error("SSH bridge closed: {0}")]
     Refused(#[source] SshFailure),
+    /// Jump `leg` and the destination share a pinned key (F-5), so a jump
+    /// could pose as the destination; nothing was connected.
+    #[cfg(any(target_os = "ios", all(test, unix)))]
+    #[error("jump host {} of the route and the host share a trusted key", .leg.saturating_add(1))]
+    RouteKeyShared { leg: usize },
+    /// A route table is published and does not list the target.
+    #[cfg(any(target_os = "ios", all(test, unix)))]
+    #[error("the host is not among the saved hosts' routes")]
+    RouteUnknown,
     #[error("SSH discovery timed out")]
     Timeout,
     #[error("SSH port forwarding is not supported on this platform")]
@@ -44,16 +68,27 @@ impl Error {
             Self::Closed => io::ErrorKind::UnexpectedEof,
             #[cfg(target_os = "ios")]
             Self::InProcess(error) => error.kind(),
-            Self::Refused(failure) => match failure {
-                SshFailure::HostKey | SshFailure::Auth => io::ErrorKind::PermissionDenied,
-                SshFailure::Unreachable | SshFailure::NoRoute | SshFailure::LocalNetworkDenied => {
-                    io::ErrorKind::NotConnected
-                }
-                SshFailure::HerdrMissing => io::ErrorKind::NotFound,
-                SshFailure::Other => io::ErrorKind::UnexpectedEof,
-            },
+            Self::Refused(failure) => refused_kind(*failure),
+            // As `Refused` with the class the jump's failure reads as.
+            #[cfg(any(target_os = "ios", all(test, unix)))]
+            Self::Jump { failure, .. } => refused_kind(super::ipad::jump_failure(*failure)),
+            #[cfg(any(target_os = "ios", all(test, unix)))]
+            Self::JumpLine(_) => io::ErrorKind::InvalidInput,
+            #[cfg(any(target_os = "ios", all(test, unix)))]
+            Self::RouteKeyShared { .. } | Self::RouteUnknown => io::ErrorKind::PermissionDenied,
             Self::Timeout => io::ErrorKind::TimedOut,
             Self::KnownHostsUnavailable | Self::OutputLimit => io::ErrorKind::InvalidData,
         }
+    }
+}
+
+fn refused_kind(failure: SshFailure) -> io::ErrorKind {
+    match failure {
+        SshFailure::HostKey | SshFailure::Auth => io::ErrorKind::PermissionDenied,
+        SshFailure::Unreachable | SshFailure::NoRoute | SshFailure::LocalNetworkDenied => {
+            io::ErrorKind::NotConnected
+        }
+        SshFailure::HerdrMissing => io::ErrorKind::NotFound,
+        SshFailure::Other => io::ErrorKind::UnexpectedEof,
     }
 }

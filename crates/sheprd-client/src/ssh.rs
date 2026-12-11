@@ -43,6 +43,8 @@ pub mod in_process;
 #[cfg(any(target_os = "ios", all(test, unix)))]
 mod ipad;
 pub(crate) mod mux;
+#[cfg(any(target_os = "ios", all(test, unix)))]
+mod routes;
 mod unverified;
 pub use core::core_connect_command;
 pub use error::Error;
@@ -50,6 +52,8 @@ pub use failure::SshFailure;
 #[cfg(target_os = "ios")]
 pub use host_key::{HostKeyChange, changed_host_key, forget_host_key};
 pub use host_key::{HostKeyFingerprint, HostKeyScan, NewHostKey, scan_host_key, trust_host_key};
+#[cfg(target_os = "ios")]
+pub use host_key::{RoutedScan, scan_host_key_routed};
 #[cfg(target_os = "ios")]
 pub(crate) use in_process::connect;
 #[cfg(target_os = "ios")]
@@ -60,6 +64,12 @@ pub use in_process::{
     probe_host_with, replace_authorized_key, resolve_destination, run_ssh_command, script_command,
     serve_command, shared_script_command,
 };
+#[cfg(target_os = "ios")]
+pub use in_process::{jump_line, probe_host_routed};
+#[cfg(any(target_os = "ios", all(test, unix)))]
+pub use routes::{Hop, JUMP_ALLOWANCE, MAX_ROUTED_HOSTS, Resolved, RouteSpec, RouteTableError};
+#[cfg(target_os = "ios")]
+pub use routes::{resolve, route_jumps, set_routes};
 pub use unverified::{HostKeys, MAX_UNVERIFIED_HOSTS, set_host_keys, set_unverified_hosts};
 #[cfg(not(target_os = "ios"))]
 mod powershell;
@@ -835,18 +845,22 @@ fn spawn_bridge(mut command: Command) -> Result<(Stream, ChildGuard)> {
 /// When every candidate was skipped, the script exits and the first refusal
 /// says why, instead of the closed bridge every other failure also ends in.
 pub(crate) fn handshake(stream: &mut (impl Read + Write), stop: &AtomicBool) -> Result<()> {
-    negotiate(stream, stop, true)
+    negotiate(stream, stop, true, Instant::now())
 }
 
 /// [`handshake`] for a client that sends no keepalives: the bridge is never
 /// asked to close on idle.
 #[cfg(windows)]
 pub(crate) fn handshake_quiet(stream: &mut (impl Read + Write), stop: &AtomicBool) -> Result<()> {
-    negotiate(stream, stop, false)
+    negotiate(stream, stop, false, Instant::now())
 }
 
-fn negotiate(stream: &mut (impl Read + Write), stop: &AtomicBool, idle: bool) -> Result<()> {
-    let started = Instant::now();
+fn negotiate(
+    stream: &mut (impl Read + Write),
+    stop: &AtomicBool,
+    idle: bool,
+    started: Instant,
+) -> Result<()> {
     let mut refused = None;
     loop {
         let status = match await_ready(stream, stop, started) {
