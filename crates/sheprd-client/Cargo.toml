@@ -38,14 +38,17 @@ tempfile.workspace          = true
 thiserror.workspace         = true
 tracing.workspace           = true
 
+# iPadOS connects with the in-process SSH client (docs/ios.md, "SSH
+# transport"); every Unix build carries its route types (`ssh::RouteSpec`).
+# The crate has no content off Unix.
 [target.'cfg(unix)'.dependencies]
+herdr-ssh.workspace = true
 rustix.workspace = true
 
 # iPadOS starts no `ssh`: the bridge runs on the in-process SSH client, which
 # signs with this installation's device key (docs/ios.md, "SSH transport").
 [target.'cfg(target_os = "ios")'.dependencies]
 sheprd-credentials.workspace = true
-herdr-ssh.workspace         = true
 # `uname` names the device in its key's `authorized_keys` comment.
 rustix = { features = ["system"], workspace = true }
 
@@ -64,9 +67,7 @@ windows-sys = { features = [
   "Win32_System_Threading",
 ], workspace = true }
 
-# `login_env`'s tests bind a socket that never listens. The iPadOS SSH
-# classification (`ssh::ipad`) is pure, so its tests run on any Unix host.
+# `login_env`'s tests bind a socket that never listens.
 [target.'cfg(unix)'.dev-dependencies]
-herdr-ssh.workspace = true
 libc.workspace = true
 nix.workspace = true

@@ -43,7 +43,7 @@ pub mod in_process;
 #[cfg(any(target_os = "ios", all(test, unix)))]
 mod ipad;
 pub(crate) mod mux;
-#[cfg(any(target_os = "ios", all(test, unix)))]
+#[cfg(unix)]
 mod routes;
 mod unverified;
 pub use core::core_connect_command;
@@ -66,10 +66,12 @@ pub use in_process::{
 };
 #[cfg(target_os = "ios")]
 pub use in_process::{jump_line, probe_host_routed};
-#[cfg(any(target_os = "ios", all(test, unix)))]
-pub use routes::{Hop, JUMP_ALLOWANCE, MAX_ROUTED_HOSTS, Resolved, RouteSpec, RouteTableError};
+#[cfg(unix)]
+pub use routes::{
+    Hop, JUMP_ALLOWANCE, MAX_ROUTED_HOSTS, Resolved, RouteSpec, RouteTableError, set_routes,
+};
 #[cfg(target_os = "ios")]
-pub use routes::{resolve, route_jumps, set_routes};
+pub use routes::{resolve, route_jumps};
 pub use unverified::{HostKeys, MAX_UNVERIFIED_HOSTS, set_host_keys, set_unverified_hosts};
 #[cfg(not(target_os = "ios"))]
 mod powershell;

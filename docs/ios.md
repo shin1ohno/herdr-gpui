@@ -277,10 +277,11 @@ remote. The iPad keeps all of that and replaces only the `ssh` process:
   `RouteSpec` per saved host (its pin name, and each jump's target and pin
   name), at most 32. A refused table is never cut short; it leaves an empty
   table, so every saved host is refused until a valid one replaces it. The
-  bridge, `run_ssh_command`, `exec_ssh_stream`, the probe and
-  `forward_connect` resolve each target through the table: before the first
-  table a target is direct under its own name; after one, a target it does
-  not list is `RouteUnknown`. Resolution reads every pin under the names the
+  route types exist on every Unix target; off iPadOS `set_routes` accepts any
+  table and keeps nothing. The bridge, `run_ssh_command`, `exec_ssh_stream`,
+  the probe and `forward_connect` resolve each target through the table:
+  before the first table a target is direct under its own name; after one, a
+  target it does not list is `RouteUnknown`. Resolution reads every pin under the names the
   spec carries, refuses a jump with no pin as that jump's unknown key, and
   refuses a host that shares a pinned key with one of its jumps
   (`RouteKeyShared`), so a jump cannot pose as the host; neither connects

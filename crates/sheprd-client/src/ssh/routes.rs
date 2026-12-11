@@ -11,15 +11,21 @@
 //! does not list is refused, and a refused publication leaves an empty
 //! table, so a bad table never lets a host be dialled the way it was before.
 //!
-//! The types are built here only on iPadOS and in this crate's Unix tests,
-//! where `herdr-ssh` is a dependency; the table itself and the functions
-//! that read the Keychain, the known hosts file or the network are iPadOS's.
+//! The types are built on every Unix target, so the app can build its
+//! table anywhere (`herdr-ssh` has no content off Unix). Off iPadOS
+//! `set_routes` accepts any table and keeps nothing. Resolution and the
+//! routed scan's core are built on iPadOS and in this crate's Unix tests;
+//! the table itself and the functions that read the Keychain, the known
+//! hosts file or the network are iPadOS's.
 
+#[cfg(any(target_os = "ios", test))]
 use super::{Error, HostKeyFingerprint, SshFailure, ipad};
-use herdr_ssh::{
-    Failure, HostKey, JumpFailure, Leg, MAX_JUMPS, PinName, Pins, Route, Scan, Target,
-};
-use std::{collections::HashMap, time::Duration};
+#[cfg(any(target_os = "ios", test))]
+use herdr_ssh::{Failure, HostKey, JumpFailure, Leg, Scan};
+use herdr_ssh::{MAX_JUMPS, PinName, Pins, Route, Target};
+#[cfg(any(target_os = "ios", test))]
+use std::collections::HashMap;
+use std::time::Duration;
 
 /// The most targets one table holds.
 pub const MAX_ROUTED_HOSTS: usize = 32;
@@ -104,6 +110,7 @@ impl RouteSpec {
     /// spec carries: a jump without pins is refused as its own unknown key,
     /// and a destination that shares a key with a jump as
     /// [`Error::RouteKeyShared`] (F-5). Nothing is connected.
+    #[cfg(any(target_os = "ios", test))]
     pub(crate) fn resolve(
         &self,
         pins: impl Fn(&PinName) -> herdr_ssh::Result<Pins>,
@@ -150,6 +157,7 @@ fn invalid(reason: &'static str) -> herdr_ssh::Error {
     herdr_ssh::Error::InvalidRoute { reason }
 }
 
+#[cfg(any(target_os = "ios", test))]
 fn keys(pins: Pins) -> Vec<HostKey> {
     match pins {
         Pins::None => Vec::new(),
@@ -181,6 +189,7 @@ pub struct Resolved {
     pub pins: Pins,
 }
 
+#[cfg(any(target_os = "ios", test))]
 impl Resolved {
     /// [`JUMP_ALLOWANCE`] for each jump of the route.
     pub(crate) fn allowance(&self) -> Duration {
@@ -191,6 +200,7 @@ impl Resolved {
 
 /// Why a route was not resolved: this crate's own refusal, or `herdr-ssh`'s
 /// (a target that does not parse, an unreadable known hosts file).
+#[cfg(any(target_os = "ios", test))]
 #[derive(Debug)]
 pub(crate) enum Refusal {
     Route(Error),
@@ -208,6 +218,7 @@ impl From<Refusal> for crate::Error {
 }
 
 /// What the last [`set_routes`](super::set_routes) left.
+#[cfg(any(target_os = "ios", test))]
 #[derive(Debug, Default)]
 pub(crate) enum Table {
     /// Nothing was published yet: every target is direct, under its own
@@ -218,6 +229,7 @@ pub(crate) enum Table {
     Published(HashMap<Target, RouteSpec>),
 }
 
+#[cfg(any(target_os = "ios", test))]
 impl Table {
     /// Replaces the table with `entries`: at most [`MAX_ROUTED_HOSTS`], each
     /// filed under its own target, none twice. A refused table leaves an
@@ -272,6 +284,7 @@ impl Table {
     }
 }
 
+#[cfg(any(target_os = "ios", test))]
 fn checked(
     entries: Vec<(String, RouteSpec)>,
 ) -> Result<HashMap<Target, RouteSpec>, RouteTableError> {
@@ -295,6 +308,7 @@ fn checked(
 /// What one routed scan found. Trusted and Changed carry the fingerprints
 /// of the pins this scan compared against, read once under the spec's pin
 /// name; New carries that name, which an approval pins under.
+#[cfg(any(target_os = "ios", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Found {
     New {
@@ -315,6 +329,7 @@ pub(crate) enum Found {
 /// resolved as for a connection, so an unpinned jump or a key shared with a
 /// jump is refused before anything is connected, and `scanner` is called
 /// once, with the route, never for the destination alone.
+#[cfg(any(target_os = "ios", test))]
 pub(crate) fn scan(
     spec: &RouteSpec,
     pins: impl Fn(&PinName) -> herdr_ssh::Result<Pins>,
@@ -357,7 +372,7 @@ fn shared_keys_allowed() -> bool {
 }
 
 /// Outside tests the check always runs.
-#[cfg(not(test))]
+#[cfg(all(target_os = "ios", not(test)))]
 fn shared_keys_allowed() -> bool {
     false
 }
@@ -407,6 +422,13 @@ mod table {
 
 #[cfg(target_os = "ios")]
 pub use table::{resolve, route_jumps, set_routes};
+
+/// Off iPadOS nothing reads a route table: any table is accepted and none is
+/// kept (C2.7).
+#[cfg(not(target_os = "ios"))]
+pub fn set_routes(_entries: Vec<(String, RouteSpec)>) -> Result<(), RouteTableError> {
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests;
